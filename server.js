@@ -27,7 +27,7 @@ const corsOptions = {
 
 app.use(cors(corsOptions));
 
-// Límites ampliados para aceptar imágenes de comprobantes grandes en Base64
+// Límites ampliados para aceptar imágenes de comprobantes y chat en Base64
 app.use(express.json({ limit: '10mb' }));
 app.use(express.urlencoded({ limit: '10mb', extended: true }));
 
@@ -108,6 +108,25 @@ const userAuthSchema = new mongoose.Schema({
 });
 const UserAuth = mongoose.model('UserAuth', userAuthSchema);
 
+// --- MODELO Y RUTAS DE SOPORTE / CHAT EN VIVO ---
+const supportChatSchema = new mongoose.Schema({
+    chatNumber: Number, // Chat #1, Chat #2, etc. en orden secuencial
+    userName: String,
+    userEmail: String,
+    messages: [{
+        sender: String, // 'user', 'admin', 'system'
+        text: String,
+        image: String,
+        quotedSender: String,
+        quotedText: String,
+        status: { type: String, default: 'sent' }, // 'sent', 'seen'
+        reaction: String,
+        timestamp: { type: Date, default: Date.now }
+    }],
+    lastActivity: { type: Date, default: Date.now }
+});
+const SupportChat = mongoose.model('SupportChat', supportChatSchema);
+
 // --- MIDDLEWARE PARA BLOQUEAR IPS BANEADAS ---
 app.use(async (req, res, next) => {
     let clientIp = req.headers['x-forwarded-for'] || req.socket.remoteAddress;
@@ -180,7 +199,6 @@ app.get('/verificar', async (req, res) => {
     const uid = req.query.uid;
     const clientIp = req.clientIp;
 
-    // FILTRO: Ignorar pings automáticos de Render (Health Check)
     if (!uid || uid === 'test_check' || uid === 'ping' || uid === 'health') {
         return res.json({ valid: false, error: "Healthcheck OK" });
     }
@@ -210,7 +228,6 @@ app.get('/api/admin/verificaciones', async (req, res) => {
     }
 });
 
-// NUEVA RUTA: Eliminar registros de verificación visuales (individuales, seleccionados o todos)
 app.delete('/api/admin/verificaciones', async (req, res) => {
     try {
         const { ids, clearAll } = req.body;
@@ -246,8 +263,6 @@ app.post('/api/admin/bloquear-ip', async (req, res) => {
         res.status(500).json({ success: false, error: 'Error al bloquear la IP.' });
     }
 });
-
-// --- RUTAS DE GESTIÓN Y DESBLOQUEO DE IPS ---
 
 app.get('/api/admin/ips-bloqueadas', async (req, res) => {
     try {
@@ -369,7 +384,6 @@ app.post('/api/auth/google', async (req, res) => {
     }
 });
 
-// Ruta para obtener datos actualizados del usuario en tiempo real
 app.get('/api/auth/usuario', async (req, res) => {
     try {
         const { email } = req.query;
@@ -572,7 +586,6 @@ app.get('/api/admin/pedidos', async (req, res) => {
     }
 });
 
-// ACTUALIZACIÓN DE PEDIDO CON INCREMENTO AUTOMÁTICO DE COMPRAS AL COMPLETAR
 app.put('/api/admin/pedidos/:id', async (req, res) => {
     try {
         const { status } = req.body; 
@@ -591,7 +604,6 @@ app.put('/api/admin/pedidos/:id', async (req, res) => {
             { new: true }
         );
 
-        // Si cambia a 'Completado' por primera vez, sumamos +1 al totalCompras del usuario
         if (status === 'Completado' && pedidoAnterior.status !== 'Completado') {
             const identificadorUsuario = updatedOrder.identifier;
             
@@ -618,6 +630,146 @@ app.delete('/api/admin/pedidos/:id', async (req, res) => {
         res.status(500).json({ error: 'Error al eliminar pedido.' });
     }
 });
+
+// --- NUEVOS ENDPOINTS DE SOPORTE / CHAT EN VIVO ---
+
+// 1. Iniciar o recuperar sesión de chat del cliente (Asigna Chat #1, Chat #2 ordenadamente)
+app.post('/api/support/chat/init', async (req, res) => {
+    try {
+        let { chatId, userName, userEmail } = req.body;
+        let chat = null;
+
+        if (chatId) {
+            chat = await SupportChat.findById(chatId);
+        }
+
+        if (!chat) {
+            const totalChats = await SupportChat.countDocuments();
+            chat = new SupportChat({
+                chatNumber: totalChats + 1,
+                userName: userName || 'Cliente Anónimo',
+                userEmail: userEmail || '',
+                messages: []
+            });
+            await chat.save();
+        }
+
+        res.json({ success: true, chatId: chat._id, chatNumber: chat.chatNumber });
+    } catch (err) {
+        res.status(500).json({ error: "Error al iniciar chat de soporte" });
+    }
+});
+
+// 2. Obtener los mensajes del chat
+app.get('/api/support/chat/:id', async (req, res) => {
+    try {
+        let chat = await SupportChat.findById(req.params.id);
+        if (!chat) return res.status(404).json({ error: "Chat no encontrado" });
+        res.json({ success: true, messages: chat.messages });
+    } catch (err) {
+        res.status(500).json({ error: "Error de servidor" });
+    }
+});
+
+// 3. Enviar mensaje (Usuario o Admin)
+app.post('/api/support/chat/:id/send', async (req, res) => {
+    try {
+        let { sender, text, image, quotedSender, quotedText } = req.body;
+        let chat = await SupportChat.findById(req.params.id);
+        if (!chat) return res.status(404).json({ error: "Chat no encontrado" });
+
+        chat.messages.push({
+            sender,
+            text,
+            image,
+            quotedSender,
+            quotedText,
+            status: 'sent',
+            timestamp: new Date()
+        });
+
+        chat.lastActivity = new Date();
+        await chat.save();
+
+        res.json({ success: true });
+    } catch (err) {
+        res.status(500).json({ error: "Error al enviar mensaje" });
+    }
+});
+
+// 4. Reaccionar con Emoji a un mensaje
+app.post('/api/support/chat/:id/react', async (req, res) => {
+    try {
+        let { msgId, emoji } = req.body;
+        let chat = await SupportChat.findById(req.params.id);
+        if (!chat) return res.status(404).json({ error: "Chat no encontrado" });
+
+        let msg = chat.messages.id(msgId);
+        if (msg) {
+            msg.reaction = emoji;
+            await chat.save();
+        }
+
+        res.json({ success: true });
+    } catch (err) {
+        res.status(500).json({ error: "Error procesando reacción" });
+    }
+});
+
+// 5. Listar todos los chats ordenados para tu Panel Admin
+app.get('/api/admin/support/chats', async (req, res) => {
+    try {
+        let chats = await SupportChat.find().sort({ lastActivity: -1 });
+        res.json({ success: true, chats });
+    } catch (err) {
+        res.status(500).json({ error: "Error al obtener lista de chats" });
+    }
+});
+
+// 6. Acción del Administrador (Unirse o Salir del Chat: "Joseph se unió al chat")
+app.post('/api/support/chat/:id/admin-action', async (req, res) => {
+    try {
+        let { action } = req.body; // 'join' o 'leave'
+        let chat = await SupportChat.findById(req.params.id);
+        if (!chat) return res.status(404).json({ error: "Chat no encontrado" });
+
+        let systemText = action === 'join' ? "Joseph se unió al chat" : "Joseph salió del chat";
+        
+        chat.messages.push({
+            sender: 'system',
+            text: systemText,
+            timestamp: new Date()
+        });
+
+        chat.lastActivity = new Date();
+        await chat.save();
+
+        res.json({ success: true });
+    } catch (err) {
+        res.status(500).json({ error: "Error en acción de administrador" });
+    }
+});
+
+// 7. Borrar chat manualmente desde tu Panel Admin
+app.delete('/api/admin/support/chat/:id', async (req, res) => {
+    try {
+        await SupportChat.findByIdAndDelete(req.params.id);
+        res.json({ success: true });
+    } catch (err) {
+        res.status(500).json({ error: "No se pudo eliminar el chat" });
+    }
+});
+
+// 8. Tarea Automática: Borrar chats inactivos por más de 24 horas
+setInterval(async () => {
+    try {
+        const hace24Horas = new Date(Date.now() - 24 * 60 * 60 * 1000);
+        await SupportChat.deleteMany({ lastActivity: { $lt: hace24Horas } });
+        console.log("[Soporte] Limpieza automática de chats inactivos (24h) ejecutada.");
+    } catch (e) {
+        console.error("Error en tarea de limpieza de chats:", e);
+    }
+}, 60 * 60 * 1000); // Se ejecuta cada hora
 
 const PORT = process.env.PORT || 3000;
 app.listen(PORT, () => {
