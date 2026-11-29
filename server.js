@@ -110,22 +110,31 @@ const UserAuth = mongoose.model('UserAuth', userAuthSchema);
 
 // --- MODELO Y RUTAS DE SOPORTE / CHAT EN VIVO ---
 const supportChatSchema = new mongoose.Schema({
-    chatNumber: Number, // Chat #1, Chat #2, etc. en orden secuencial
+    chatNumber: Number,
     userName: String,
     userEmail: String,
     messages: [{
-        sender: String, // 'user', 'admin', 'system'
+        sender: String,
         text: String,
         image: String,
         quotedSender: String,
         quotedText: String,
-        status: { type: String, default: 'sent' }, // 'sent', 'seen'
+        status: { type: String, default: 'sent' },
         reaction: String,
         timestamp: { type: Date, default: Date.now }
     }],
     lastActivity: { type: Date, default: Date.now }
 });
 const SupportChat = mongoose.model('SupportChat', supportChatSchema);
+
+// --- NUEVO: MODELO DE ESTADO DE MANTENIMIENTO ---
+const gameStatusSchema = new mongoose.Schema({
+    gameId: { type: String, unique: true, required: true },
+    name: { type: String, required: true },
+    maintenance: { type: Boolean, default: false },
+    updatedAt: { type: Date, default: Date.now }
+});
+const GameStatus = mongoose.model('GameStatus', gameStatusSchema);
 
 // --- MIDDLEWARE PARA BLOQUEAR IPS BANEADAS ---
 app.use(async (req, res, next) => {
@@ -633,7 +642,6 @@ app.delete('/api/admin/pedidos/:id', async (req, res) => {
 
 // --- NUEVOS ENDPOINTS DE SOPORTE / CHAT EN VIVO ---
 
-// 1. Iniciar o recuperar sesión de chat del cliente (Asigna Chat #1, Chat #2 ordenadamente)
 app.post('/api/support/chat/init', async (req, res) => {
     try {
         let { chatId, userName, userEmail } = req.body;
@@ -660,7 +668,6 @@ app.post('/api/support/chat/init', async (req, res) => {
     }
 });
 
-// 2. Obtener los mensajes del chat
 app.get('/api/support/chat/:id', async (req, res) => {
     try {
         let chat = await SupportChat.findById(req.params.id);
@@ -671,7 +678,6 @@ app.get('/api/support/chat/:id', async (req, res) => {
     }
 });
 
-// 3. Enviar mensaje (Usuario o Admin)
 app.post('/api/support/chat/:id/send', async (req, res) => {
     try {
         let { sender, text, image, quotedSender, quotedText } = req.body;
@@ -697,7 +703,6 @@ app.post('/api/support/chat/:id/send', async (req, res) => {
     }
 });
 
-// 4. Reaccionar con Emoji a un mensaje
 app.post('/api/support/chat/:id/react', async (req, res) => {
     try {
         let { msgId, emoji } = req.body;
@@ -716,7 +721,6 @@ app.post('/api/support/chat/:id/react', async (req, res) => {
     }
 });
 
-// 5. Listar todos los chats ordenados para tu Panel Admin
 app.get('/api/admin/support/chats', async (req, res) => {
     try {
         let chats = await SupportChat.find().sort({ lastActivity: -1 });
@@ -726,10 +730,9 @@ app.get('/api/admin/support/chats', async (req, res) => {
     }
 });
 
-// 6. Acción del Administrador (Unirse o Salir del Chat: "Joseph se unió al chat")
 app.post('/api/support/chat/:id/admin-action', async (req, res) => {
     try {
-        let { action } = req.body; // 'join' o 'leave'
+        let { action } = req.body;
         let chat = await SupportChat.findById(req.params.id);
         if (!chat) return res.status(404).json({ error: "Chat no encontrado" });
 
@@ -750,7 +753,6 @@ app.post('/api/support/chat/:id/admin-action', async (req, res) => {
     }
 });
 
-// 7. Borrar chat manualmente desde tu Panel Admin
 app.delete('/api/admin/support/chat/:id', async (req, res) => {
     try {
         await SupportChat.findByIdAndDelete(req.params.id);
@@ -760,7 +762,6 @@ app.delete('/api/admin/support/chat/:id', async (req, res) => {
     }
 });
 
-// 8. Tarea Automática: Borrar chats inactivos por más de 24 horas
 setInterval(async () => {
     try {
         const hace24Horas = new Date(Date.now() - 24 * 60 * 60 * 1000);
@@ -769,7 +770,94 @@ setInterval(async () => {
     } catch (e) {
         console.error("Error en tarea de limpieza de chats:", e);
     }
-}, 60 * 60 * 1000); // Se ejecuta cada hora
+}, 60 * 60 * 1000);
+
+// --- NUEVO: RUTAS DE MANTENIMIENTO DE JUEGOS ---
+
+app.get('/api/games-status', async (req, res) => {
+    try {
+        const juegos = await GameStatus.find();
+        const status = {};
+        juegos.forEach(g => { status[g.gameId] = g.maintenance; });
+        res.json({ success: true, status });
+    } catch (error) {
+        res.status(500).json({ success: false, error: 'Error al obtener estados de mantenimiento.' });
+    }
+});
+
+app.get('/api/admin/games-status', async (req, res) => {
+    try {
+        const juegos = await GameStatus.find().sort({ name: 1 });
+        res.json({ success: true, games: juegos });
+    } catch (error) {
+        res.status(500).json({ success: false, error: 'Error al obtener la lista de juegos.' });
+    }
+});
+
+app.put('/api/admin/games-status/:gameId', async (req, res) => {
+    try {
+        const { maintenance } = req.body;
+        const updated = await GameStatus.findOneAndUpdate(
+            { gameId: req.params.gameId },
+            { maintenance: !!maintenance, updatedAt: new Date() },
+            { new: true }
+        );
+        if (!updated) {
+            return res.status(404).json({ success: false, error: 'Juego no encontrado.' });
+        }
+        res.json({ success: true, game: updated });
+    } catch (error) {
+        res.status(500).json({ success: false, error: 'Error al actualizar el estado del juego.' });
+    }
+});
+
+// --- SEED: Llenar la colección con los 28 juegos la primera vez ---
+async function seedGameStatus() {
+    try {
+        const count = await GameStatus.countDocuments();
+        if (count === 0) {
+            const juegos = [
+                { gameId: 'freefire', name: 'Free Fire' },
+                { gameId: 'roblox', name: 'Roblox' },
+                { gameId: 'bloodstrike', name: 'Blood Strike' },
+                { gameId: 'mobilelegends', name: 'Mobile Legends' },
+                { gameId: 'leagueoflegends', name: 'League of Legends' },
+                { gameId: 'clashroyale', name: 'Clash Royale' },
+                { gameId: 'clashofclans', name: 'Clash of Clans' },
+                { gameId: 'brawlstars', name: 'Brawl Stars' },
+                { gameId: 'minecraft', name: 'Minecraft (PC)' },
+                { gameId: 'valorant', name: 'Valorant Points' },
+                { gameId: 'genshinimpact', name: 'Genshin Impact' },
+                { gameId: 'pubgmobile', name: 'PUBG Mobile' },
+                { gameId: 'arenabreakout', name: 'Arena Breakout' },
+                { gameId: 'marvelrivals', name: 'Marvel Rivals' },
+                { gameId: 'playstation', name: 'PlayStation' },
+                { gameId: 'xbox', name: 'Xbox' },
+                { gameId: 'nintendo', name: 'Nintendo' },
+                { gameId: 'steam', name: 'Steam' },
+                { gameId: 'eneba', name: 'Eneba' },
+                { gameId: 'fortnite', name: 'Fortnite (PC)' },
+                { gameId: 'discordnitro', name: 'Discord Nitro' },
+                { gameId: 'spotify', name: 'Spotify' },
+                { gameId: 'canva', name: 'Canva' },
+                { gameId: 'duolingo', name: 'Duolingo' },
+                { gameId: 'netflix', name: 'Netflix' },
+                { gameId: 'hbomax', name: 'HBO Max' },
+                { gameId: 'disney', name: 'Disney+' },
+                { gameId: 'crunchyroll', name: 'Crunchyroll' }
+            ];
+            await GameStatus.insertMany(juegos);
+            console.log('✅ Seed de GameStatus completado (28 juegos)');
+        }
+    } catch (e) {
+        console.error('Error en seed de GameStatus:', e.message);
+    }
+}
+
+// Arrancar el seed cuando Mongo esté conectado
+mongoose.connection.once('open', () => {
+    seedGameStatus();
+});
 
 const PORT = process.env.PORT || 3000;
 app.listen(PORT, () => {
