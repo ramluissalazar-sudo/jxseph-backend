@@ -1,0 +1,1487 @@
+'use strict';
+
+/**
+ * STRIX Store API
+ * Node.js 18+ / Express / MongoDB Atlas
+ *
+ * IMPORTANT:
+ * - Never place credentials in this file. Configure them in Render Environment.
+ * - Admin routes require a JWT with role=admin.
+ * - Payment confirmation depends on your Google Apps Script returning { ok: true }.
+ */
+
+require('dotenv').config();
+
+const express = require('express');
+const cors = require('cors');
+const mongoose = require('mongoose');
+const helmet = require('helmet');
+const rateLimit = require('express-rate-limit');
+const bcrypt = require('bcryptjs');
+const jwt = require('jsonwebtoken');
+const multer = require('multer');
+const crypto = require('crypto');
+const { OAuth2Client } = require('google-auth-library');
+const { buildEmail } = require('./emailTemplates');
+
+const app = express();
+app.disable('x-powered-by');
+app.set('trust proxy', 1);
+
+const PORT = Number(process.env.PORT || 3000);
+const MONGODB_URI = process.env.MONGODB_URI;
+const JWT_SECRET = process.env.JWT_SECRET;
+const JWT_EXPIRES_IN = process.env.JWT_EXPIRES_IN || '7d';
+const GOOGLE_CLIENT_ID = process.env.GOOGLE_CLIENT_ID || '';
+const GOOGLE_CLIENT = GOOGLE_CLIENT_ID ? new OAuth2Client(GOOGLE_CLIENT_ID) : null;
+const PAGO_MOVIL_SCRIPT_URL = process.env.PAGO_MOVIL_SCRIPT_URL || '';
+const RESEND_API_KEY = process.env.RESEND_API_KEY || '';
+const EMAIL_FROM = process.env.EMAIL_FROM || '';
+const EMAIL_LOGO_URL = process.env.EMAIL_LOGO_URL || '';
+const FRONTEND_ORIGINS = (process.env.FRONTEND_ORIGINS || 'http://localhost:3000,http://127.0.0.1:3000,http://localhost:5500,http://127.0.0.1:5500')
+  .split(',').map(v => v.trim()).filter(Boolean);
+const ADMIN_EMAIL = (process.env.ADMIN_EMAIL || '').trim().toLowerCase();
+const ADMIN_PASSWORD = process.env.ADMIN_PASSWORD || '';
+const DEFAULT_POINTS_PER_100_BS = Math.max(0, Number(process.env.DEFAULT_POINTS_PER_100_BS || 1));
+
+if (!MONGODB_URI) throw new Error('Falta MONGODB_URI en las variables de entorno.');
+if (!JWT_SECRET || JWT_SECRET.length < 32) throw new Error('Configura JWT_SECRET con al menos 32 caracteres aleatorios.');
+
+app.use(helmet({ crossOriginResourcePolicy: { policy: 'cross-origin' } }));
+app.use(cors({
+  origin(origin, callback) {
+    if (!origin || FRONTEND_ORIGINS.includes(origin)) return callback(null, true);
+    return callback(new Error('Origen no autorizado por CORS.'));
+  },
+  methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
+  allowedHeaders: ['Content-Type', 'Authorization', 'X-Chat-Token'],
+  credentials: false,
+  maxAge: 86400
+}));
+app.use(express.json({ limit: '8mb' }));
+app.use(express.urlencoded({ extended: true, limit: '1mb' }));
+
+const generalLimiter = rateLimit({ windowMs: 15 * 60 * 1000, limit: 400, standardHeaders: 'draft-8', legacyHeaders: false });
+const authLimiter = rateLimit({ windowMs: 15 * 60 * 1000, limit: 20, standardHeaders: 'draft-8', legacyHeaders: false, message: { success: false, message: 'Demasiados intentos. Prueba de nuevo más tarde.' } });
+const verifyLimiter = rateLimit({ windowMs: 60 * 1000, limit: 15, standardHeaders: 'draft-8', legacyHeaders: false });
+const paymentLimiter = rateLimit({ windowMs: 10 * 60 * 1000, limit: 10, standardHeaders: 'draft-8', legacyHeaders: false });
+app.use('/api', generalLimiter);
+
+mongoose.set('strictQuery', true);
+
+// -----------------------------------------------------------------------------
+// MODELOS. Los nombres compatibles con el backend anterior se conservan.
+// -----------------------------------------------------------------------------
+
+const blockedIpSchema = new mongoose.Schema({
+  ip: { type: String, unique: true, required: true, trim: true },
+  reason: { type: String, default: 'Bloqueado por administrador', maxlength: 300 },
+  createdAt: { type: Date, default: Date.now }
+});
+const BlockedIp = mongoose.models.BlockedIp || mongoose.model('BlockedIp', blockedIpSchema);
+
+const cacheSchema = new mongoose.Schema({
+  uid: { type: String, unique: true, required: true, index: true },
+  nombre: { type: String, required: true },
+  createdAt: { type: Date, default: Date.now }
+});
+const CacheModel = mongoose.models.uids_cache || mongoose.model('uids_cache', cacheSchema);
+
+const redeemCodeSchema = new mongoose.Schema({
+  code: { type: String, unique: true, uppercase: true, required: true, trim: true },
+  game: { type: String, required: true },
+  packageType: { type: String, required: true },
+  used: { type: Boolean, default: false },
+  usedByUid: { type: String, default: null },
+  usedByName: { type: String, default: null },
+  usedByEmail: { type: String, default: null },
+  createdAt: { type: Date, default: Date.now }
+});
+const RedeemCode = mongoose.models.RedeemCode || mongoose.model('RedeemCode', redeemCodeSchema);
+
+const redeemCooldownSchema = new mongoose.Schema({
+  uid: { type: String, unique: true, required: true },
+  lastRedeemTime: { type: Date, required: true }
+});
+const RedeemCooldown = mongoose.models.RedeemCooldown || mongoose.model('RedeemCooldown', redeemCooldownSchema);
+
+const userAuthSchema = new mongoose.Schema({
+  nombre: { type: String, required: true, trim: true, maxlength: 100 },
+  email: { type: String, unique: true, required: true, lowercase: true, trim: true, index: true },
+  // password se conserva únicamente para migrar los usuarios antiguos. Nunca se vuelve a guardar en texto plano.
+  password: { type: String, select: false },
+  passwordHash: { type: String, select: false },
+  telefono: { type: String, default: '' },
+  googleId: { type: String, default: '' },
+  foto: { type: String, default: '' },
+  role: { type: String, enum: ['user', 'admin'], default: 'user' },
+  active: { type: Boolean, default: true },
+  totalCompras: { type: Number, default: 0 },
+  points: { type: Number, default: 0, min: 0 },
+  favoriteProductIds: { type: [String], default: [] },
+  createdAt: { type: Date, default: Date.now }
+}, { minimize: false });
+const UserAuth = mongoose.models.UserAuth || mongoose.model('UserAuth', userAuthSchema);
+
+const orderSchema = new mongoose.Schema({
+  orderId: { type: String, unique: true, required: true, index: true },
+  userId: { type: mongoose.Schema.Types.ObjectId, ref: 'UserAuth', default: null, index: true },
+  identifier: { type: String, default: '', lowercase: true, trim: true, index: true },
+  email: { type: String, default: '', lowercase: true, trim: true },
+  phone: { type: String, default: '' },
+  productId: { type: String, default: '' },
+  productName: { type: String, default: '' },
+  category: { type: String, default: '' },
+  uidFreeFire: { type: String, default: '' },
+  playerName: { type: String, default: '' },
+  packageType: { type: String, default: '' },
+  quantity: { type: Number, default: 1, min: 1, max: 99 },
+  amountBs: { type: Number, default: 0, min: 0 },
+  discountBs: { type: Number, default: 0, min: 0 },
+  couponCode: { type: String, default: '' },
+  reference: { type: String, default: '', index: true },
+  receiptImage: { type: String, default: '' },
+  paymentVerified: { type: Boolean, default: false },
+  paymentVerification: { type: mongoose.Schema.Types.Mixed, default: null },
+  paymentMethod: { type: String, default: 'Pago Móvil' },
+  status: { type: String, enum: ['Pendiente', 'Completado', 'Cancelado'], default: 'Pendiente', index: true },
+  pointsAwarded: { type: Boolean, default: false },
+  emailDelivery: {
+    status: { type: String, default: 'not_sent' },
+    sentAt: { type: Date, default: null },
+    lastError: { type: String, default: '' }
+  },
+  ipAddress: { type: String, default: '' },
+  createdAt: { type: Date, default: Date.now },
+  updatedAt: { type: Date, default: Date.now }
+}, { minimize: false });
+const Order = mongoose.models.Order || mongoose.model('Order', orderSchema);
+
+const verificationLogSchema = new mongoose.Schema({
+  ip: String,
+  uid: String,
+  success: Boolean,
+  playerName: String,
+  error: String,
+  createdAt: { type: Date, default: Date.now, index: true }
+});
+const VerificationLog = mongoose.models.VerificationLog || mongoose.model('VerificationLog', verificationLogSchema);
+
+const supportChatSchema = new mongoose.Schema({
+  chatNumber: Number,
+  userId: { type: mongoose.Schema.Types.ObjectId, ref: 'UserAuth', default: null },
+  userName: { type: String, default: 'Cliente Anónimo' },
+  userEmail: { type: String, default: '', lowercase: true },
+  accessTokenHash: { type: String, default: '' },
+  messages: [{
+    sender: String,
+    text: { type: String, default: '', maxlength: 4000 },
+    image: { type: String, default: '' },
+    quotedSender: String,
+    quotedText: String,
+    status: { type: String, default: 'sent' },
+    reaction: String,
+    timestamp: { type: Date, default: Date.now }
+  }],
+  lastActivity: { type: Date, default: Date.now, index: true },
+  createdAt: { type: Date, default: Date.now }
+});
+const SupportChat = mongoose.models.SupportChat || mongoose.model('SupportChat', supportChatSchema);
+
+const gameStatusSchema = new mongoose.Schema({
+  gameId: { type: String, unique: true, required: true },
+  name: { type: String, required: true },
+  maintenance: { type: Boolean, default: false },
+  updatedAt: { type: Date, default: Date.now }
+});
+const GameStatus = mongoose.models.GameStatus || mongoose.model('GameStatus', gameStatusSchema);
+
+const paymentReferenceSchema = new mongoose.Schema({
+  reference: { type: String, unique: true, required: true, index: true },
+  amountBs: Number,
+  orderId: String,
+  phone: String,
+  verifiedAt: { type: Date, default: Date.now },
+  providerResponse: mongoose.Schema.Types.Mixed
+});
+const PaymentReference = mongoose.models.PaymentReference || mongoose.model('PaymentReference', paymentReferenceSchema);
+
+const couponSchema = new mongoose.Schema({
+  code: { type: String, unique: true, uppercase: true, required: true, trim: true },
+  discountPercent: { type: Number, required: true, min: 1, max: 100 },
+  active: { type: Boolean, default: true },
+  usageLimit: { type: Number, default: 0 }, // 0 = ilimitado
+  usedCount: { type: Number, default: 0 },
+  startsAt: Date,
+  expiresAt: Date,
+  productIds: { type: [String], default: [] },
+  createdAt: { type: Date, default: Date.now }
+});
+const Coupon = mongoose.models.Coupon || mongoose.model('Coupon', couponSchema);
+
+const productSchema = new mongoose.Schema({
+  productId: { type: String, unique: true, required: true, trim: true },
+  name: { type: String, required: true, trim: true },
+  description: { type: String, default: '' },
+  category: { type: String, default: 'games' },
+  image: { type: String, default: '' },
+  coverImage: { type: String, default: '' },
+  rating: { type: String, default: '5.0' },
+  sales: { type: String, default: '' },
+  popular: { type: Boolean, default: false },
+  active: { type: Boolean, default: true },
+  maintenance: { type: Boolean, default: false },
+  pointsPer100Bs: { type: Number, default: null, min: 0 },
+  packages: [{
+    packageId: String,
+    name: String,
+    description: String,
+    priceBs: { type: Number, min: 0 },
+    active: { type: Boolean, default: true }
+  }],
+  updatedAt: { type: Date, default: Date.now },
+  createdAt: { type: Date, default: Date.now }
+});
+const Product = mongoose.models.Product || mongoose.model('Product', productSchema);
+
+const pointsLedgerSchema = new mongoose.Schema({
+  userId: { type: mongoose.Schema.Types.ObjectId, ref: 'UserAuth', required: true, index: true },
+  email: { type: String, lowercase: true, trim: true },
+  amount: { type: Number, required: true },
+  type: { type: String, enum: ['purchase', 'redeem', 'adjustment'], required: true },
+  description: { type: String, default: '' },
+  orderId: { type: String, default: '' },
+  createdAt: { type: Date, default: Date.now }
+});
+pointsLedgerSchema.index({ orderId: 1, type: 1 }, { unique: true, partialFilterExpression: { orderId: { $gt: '' }, type: 'purchase' } });
+const PointsLedger = mongoose.models.PointsLedger || mongoose.model('PointsLedger', pointsLedgerSchema);
+
+const pointsRewardSchema = new mongoose.Schema({
+  rewardId: { type: String, unique: true, required: true },
+  name: { type: String, required: true, maxlength: 140 },
+  description: { type: String, default: '', maxlength: 500 },
+  pointsCost: { type: Number, required: true, min: 1 },
+  type: { type: String, enum: ['coupon', 'digital', 'manual'], default: 'coupon' },
+  stock: { type: Number, default: -1, min: -1 }, // -1 = ilimitado; 0 = agotado
+  active: { type: Boolean, default: true },
+  createdAt: { type: Date, default: Date.now },
+  updatedAt: { type: Date, default: Date.now }
+});
+const PointsReward = mongoose.models.PointsReward || mongoose.model('PointsReward', pointsRewardSchema);
+
+const pointsRedemptionSchema = new mongoose.Schema({
+  redemptionCode: { type: String, unique: true, required: true },
+  rewardId: { type: String, required: true },
+  rewardName: { type: String, required: true },
+  userId: { type: mongoose.Schema.Types.ObjectId, ref: 'UserAuth', required: true, index: true },
+  email: { type: String, lowercase: true, trim: true },
+  pointsSpent: { type: Number, required: true },
+  status: { type: String, enum: ['Pendiente', 'Entregado', 'Cancelado'], default: 'Pendiente' },
+  createdAt: { type: Date, default: Date.now },
+  updatedAt: { type: Date, default: Date.now }
+});
+const PointsRedemption = mongoose.models.PointsRedemption || mongoose.model('PointsRedemption', pointsRedemptionSchema);
+
+const reviewSchema = new mongoose.Schema({
+  productId: { type: String, required: true, index: true },
+  userId: { type: mongoose.Schema.Types.ObjectId, ref: 'UserAuth', required: true },
+  userName: { type: String, required: true },
+  avatarUrl: { type: String, default: '' },
+  rating: { type: Number, required: true, min: 1, max: 5 },
+  comment: { type: String, required: true, maxlength: 1200, trim: true },
+  createdAt: { type: Date, default: Date.now }
+});
+reviewSchema.index({ productId: 1, userId: 1 }, { unique: true });
+const Review = mongoose.models.Review || mongoose.model('Review', reviewSchema);
+
+// Verificación de correo y recuperación de contraseña.
+const emailVerificationSchema = new mongoose.Schema({
+  email: { type: String, unique: true, required: true, lowercase: true, trim: true },
+  codeHash: { type: String, required: true },
+  expiresAt: { type: Date, required: true },
+  lastSentAt: { type: Date, required: true },
+  attempts: { type: Number, default: 0 },
+  verifiedAt: { type: Date, default: null }
+}, { timestamps: true });
+const EmailVerification = mongoose.models.EmailVerification || mongoose.model('EmailVerification', emailVerificationSchema);
+const passwordResetSchema = new mongoose.Schema({
+  userId: { type: mongoose.Schema.Types.ObjectId, ref: 'UserAuth', required: true, index: true },
+  tokenHash: { type: String, required: true, unique: true },
+  expiresAt: { type: Date, required: true },
+  usedAt: { type: Date, default: null }
+}, { timestamps: true });
+const PasswordReset = mongoose.models.PasswordReset || mongoose.model('PasswordReset', passwordResetSchema);
+
+const emailHistorySchema = new mongoose.Schema({
+  to: { type: String, required: true, lowercase: true, trim: true },
+  type: { type: String, required: true },
+  subject: { type: String, default: '' },
+  status: { type: String, enum: ['sent', 'error'], default: 'sent' },
+  error: { type: String, default: '' },
+  createdAt: { type: Date, default: Date.now, index: true }
+});
+const EmailHistory = mongoose.models.EmailHistory || mongoose.model('EmailHistory', emailHistorySchema);
+
+// -----------------------------------------------------------------------------
+// UTILIDADES / MIDDLEWARE DE SEGURIDAD
+// -----------------------------------------------------------------------------
+
+const cleanEmail = value => String(value || '').trim().toLowerCase();
+const cleanText = (value, max = 160) => String(value ?? '').trim().slice(0, max);
+const validEmail = value => /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(String(value || ''));
+const validObjectId = value => mongoose.Types.ObjectId.isValid(value);
+const bearerToken = req => {
+  const header = req.headers.authorization || '';
+  return header.startsWith('Bearer ') ? header.slice(7).trim() : '';
+};
+function signToken(user) {
+  return jwt.sign({ sub: String(user._id), email: user.email, role: user.role || 'user' }, JWT_SECRET, { expiresIn: JWT_EXPIRES_IN, issuer: 'strix-store' });
+}
+async function optionalAuth(req, res, next) {
+  const token = bearerToken(req);
+  if (!token) return next();
+  try {
+    const payload = jwt.verify(token, JWT_SECRET, { issuer: 'strix-store' });
+    const user = await UserAuth.findById(payload.sub);
+    if (user && user.active) req.user = user;
+  } catch (_) { /* La ruta pública puede continuar sin sesión; las protegidas la rechazarán. */ }
+  next();
+}
+async function requireAuth(req, res, next) {
+  const token = bearerToken(req);
+  if (!token) return res.status(401).json({ success: false, error: 'Inicia sesión para continuar.' });
+  try {
+    const payload = jwt.verify(token, JWT_SECRET, { issuer: 'strix-store' });
+    const user = await UserAuth.findById(payload.sub);
+    if (!user || !user.active) return res.status(401).json({ success: false, error: 'Sesión inválida o usuario deshabilitado.' });
+    req.user = user;
+    next();
+  } catch (_) {
+    return res.status(401).json({ success: false, error: 'Token vencido o inválido.' });
+  }
+}
+function requireAdmin(req, res, next) {
+  if (!req.user || req.user.role !== 'admin') return res.status(403).json({ success: false, error: 'Acceso exclusivo para administradores.' });
+  next();
+}
+const adminOnly = [requireAuth, requireAdmin];
+
+// Comprueba IP bloqueada antes de procesar la petición. No bloquea health checks ni preflight.
+app.use(async (req, res, next) => {
+  req.clientIp = String(req.ip || req.socket.remoteAddress || 'unknown').replace(/^::ffff:/, '');
+  if (req.method === 'OPTIONS' || req.path === '/' || req.path === '/api/health') return next();
+  try {
+    const blocked = await BlockedIp.findOne({ ip: req.clientIp }).lean();
+    if (blocked) return res.status(403).json({ success: false, error: 'Tu dirección IP está bloqueada.', reason: blocked.reason });
+  } catch (err) {
+    console.error('[IP] No se pudo consultar la lista de bloqueo:', err.message);
+  }
+  next();
+});
+
+const upload = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: 5 * 1024 * 1024, files: 1 },
+  fileFilter(req, file, cb) {
+    const allowed = ['image/jpeg', 'image/png', 'image/webp'];
+    if (!allowed.includes(file.mimetype)) return cb(new Error('El comprobante debe ser JPG, PNG o WEBP.'));
+    cb(null, true);
+  }
+});
+function getReceipt(req) {
+  if (req.file) return `data:${req.file.mimetype};base64,${req.file.buffer.toString('base64')}`;
+  const raw = req.body?.receiptImage || req.body?.comprobanteBase64 || '';
+  if (typeof raw !== 'string') return '';
+  if (raw.length > 7 * 1024 * 1024) throw new Error('El comprobante supera el tamaño permitido.');
+  if (raw && !/^data:image\/(jpeg|png|webp);base64,[A-Za-z0-9+/=]+$/.test(raw)) throw new Error('Formato de comprobante no válido.');
+  return raw;
+}
+function makeOrderId() {
+  return `SX-${Date.now().toString(36).toUpperCase()}-${crypto.randomBytes(3).toString('hex').toUpperCase()}`;
+}
+function publicUser(user) {
+  return { id: String(user._id), nombre: user.nombre, email: user.email, telefono: user.telefono || '', foto: user.foto || '', role: user.role, totalCompras: user.totalCompras || 0, points: user.points || 0, createdAt: user.createdAt };
+}
+
+// -----------------------------------------------------------------------------
+// HEALTH
+// -----------------------------------------------------------------------------
+app.get('/', (req, res) => res.json({ service: 'STRIX Store API', status: 'online', version: '2.0.0' }));
+app.get('/api/health', (req, res) => res.json({ success: true, status: 'ok', database: mongoose.connection.readyState === 1 ? 'connected' : 'connecting' }));
+
+// -----------------------------------------------------------------------------
+// FREE FIRE UID - cache MongoDB + cinco credenciales configuradas en Render
+// FREE_FIRE_API_ACCOUNTS='[{"useruid":"...","apiKey":"..."}, ...]'
+// o FREE_FIRE_API_1_USERUID / FREE_FIRE_API_1_KEY hasta _5.
+// -----------------------------------------------------------------------------
+function loadFreeFireAccounts() {
+  if (process.env.FREE_FIRE_API_ACCOUNTS) {
+    try {
+      const parsed = JSON.parse(process.env.FREE_FIRE_API_ACCOUNTS);
+      if (Array.isArray(parsed)) return parsed.filter(x => x && x.useruid && x.apiKey).slice(0, 5);
+    } catch (err) { console.error('[Free Fire] FREE_FIRE_API_ACCOUNTS no contiene JSON válido.'); }
+  }
+  const list = [];
+  for (let i = 1; i <= 5; i++) {
+    const useruid = process.env[`FREE_FIRE_API_${i}_USERUID`];
+    const apiKey = process.env[`FREE_FIRE_API_${i}_KEY`];
+    if (useruid && apiKey) list.push({ useruid, apiKey });
+  }
+  return list;
+}
+async function processUidVerification(rawUid, ip) {
+  const uid = cleanText(rawUid, 24);
+  if (!/^\d{6,20}$/.test(uid)) {
+    await VerificationLog.create({ ip, uid, success: false, playerName: '', error: 'UID con formato no válido.' });
+    return { valid: false, error: 'Introduce un UID numérico válido.' };
+  }
+  try {
+    const cached = await CacheModel.findOne({ uid }).lean();
+    if (cached) {
+      await VerificationLog.create({ ip, uid, success: true, playerName: cached.nombre, error: '' });
+      return { valid: true, AccountName: cached.nombre, playerName: cached.nombre, cached: true };
+    }
+    const accounts = loadFreeFireAccounts();
+    if (!accounts.length) return { valid: false, error: 'El servicio de verificación no está configurado.' };
+
+    let playerName = '';
+    for (const account of accounts) {
+      const url = new URL('https://proapis.hlgamingofficial.com/main/games/freefire/validation/api');
+      url.searchParams.set('sectionName', 'freefireValidation');
+      url.searchParams.set('useruid', account.useruid);
+      url.searchParams.set('api', account.apiKey);
+      url.searchParams.set('uid', uid);
+      url.searchParams.set('region', 'US');
+      try {
+        const response = await fetch(url, { signal: AbortSignal.timeout(12000) });
+        const body = await response.text();
+        if (!response.ok || body.trim().startsWith('<')) continue;
+        const data = JSON.parse(body);
+        const quotaError = data.error_code === 'QUOTA_LIMIT_REACHED' || data.status === 'quota_exceeded' || data.error === 'Auth Failed';
+        if (quotaError) continue;
+        if (data.result?.valid && data.result?.AccountName) {
+          playerName = cleanText(data.result.AccountName, 100);
+          break;
+        }
+      } catch (err) {
+        console.warn('[Free Fire] Una cuenta API falló; se prueba la siguiente:', err.message);
+      }
+    }
+    if (!playerName) {
+      await VerificationLog.create({ ip, uid, success: false, playerName: 'No encontrado', error: 'UID no válido o cuentas API agotadas.' });
+      return { valid: false, error: 'UID no válido o servicio temporalmente no disponible.' };
+    }
+    await CacheModel.updateOne({ uid }, { $setOnInsert: { uid, nombre: playerName } }, { upsert: true });
+    await VerificationLog.create({ ip, uid, success: true, playerName, error: '' });
+    return { valid: true, AccountName: playerName, playerName, cached: false };
+  } catch (err) {
+    try { await VerificationLog.create({ ip, uid, success: false, playerName: 'Error de servidor', error: err.message }); } catch (_) {}
+    console.error('[Free Fire] Error de verificación:', err.message);
+    return { valid: false, error: 'Error interno al verificar el UID.' };
+  }
+}
+app.get('/verificar', verifyLimiter, async (req, res) => {
+  const result = await processUidVerification(req.query.uid, req.clientIp);
+  res.json(result);
+});
+app.post('/api/verificar-id', verifyLimiter, async (req, res) => {
+  const result = await processUidVerification(req.body?.uid, req.clientIp);
+  res.json({ success: result.valid, valid: result.valid, playerName: result.playerName || result.AccountName || null, AccountName: result.AccountName || null, cached: !!result.cached, error: result.error || null });
+});
+
+// -----------------------------------------------------------------------------
+// AUTH - registro, login compatible y Google ID token real verificado
+// -----------------------------------------------------------------------------
+
+function hashSecret(value) { return crypto.createHash('sha256').update(String(value)).digest('hex'); }
+async function sendTransactionalEmail({ to, subject, html }) {
+  if (!RESEND_API_KEY || !EMAIL_FROM) throw new Error('Resend no está configurado (RESEND_API_KEY / EMAIL_FROM).');
+  const response = await fetch('https://api.resend.com/emails', {
+    method: 'POST', headers: { Authorization: `Bearer ${RESEND_API_KEY}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ from: EMAIL_FROM, to: [to], subject, html }), signal: AbortSignal.timeout(15000)
+  });
+  const result = await response.json().catch(() => ({}));
+  if (!response.ok) throw new Error(result.message || `Resend respondió ${response.status}`);
+  return result;
+}
+function brandedEmail(title, body) {
+  const logo = EMAIL_LOGO_URL ? `<img src="${escapeHtml(EMAIL_LOGO_URL)}" alt="STRIX" style="max-width:150px;max-height:55px">` : '<strong style="font-size:26px;letter-spacing:2px;color:#fff">STRI<span style="color:#c6ff00">X</span></strong>';
+  return `<!doctype html><html><body style="margin:0;background:#090b09;color:#f4f6f1;font-family:Arial,sans-serif;padding:32px 12px"><div style="max-width:560px;margin:auto;background:#111511;border:1px solid #293029;border-radius:16px;overflow:hidden"><div style="padding:28px">${logo}</div><div style="height:3px;background:#c6ff00"></div><div style="padding:30px 28px"><h1 style="font-size:23px">${escapeHtml(title)}</h1>${body}<p style="margin-top:28px;font-weight:bold">STRIX Store</p></div></div></body></html>`;
+}
+
+// Solicitar código de verificación de correo (6 dígitos, 10 minutos, cooldown 60 s).
+app.post('/api/auth/send-code', authLimiter, async (req, res) => {
+  try {
+    const email = cleanEmail(req.body?.email);
+    if (!validEmail(email)) return res.status(400).json({ success: false, message: 'Introduce un correo válido.' });
+    if (await UserAuth.exists({ email })) return res.status(409).json({ success: false, message: 'Este correo ya está registrado.' });
+    const previous = await EmailVerification.findOne({ email });
+    if (previous && Date.now() - previous.lastSentAt.getTime() < 60000) return res.status(429).json({ success: false, message: 'Espera un minuto antes de solicitar otro código.' });
+    const code = String(crypto.randomInt(0, 1000000)).padStart(6, '0');
+    await EmailVerification.findOneAndUpdate({ email }, { $set: { codeHash: hashSecret(code), expiresAt: new Date(Date.now() + 10 * 60 * 1000), lastSentAt: new Date(), attempts: 0, verifiedAt: null } }, { upsert: true, new: true });
+    const html = brandedEmail('Verifica tu correo', `<p style="color:#b8c0b4;line-height:1.6">Usa este código para verificar tu correo electrónico:</p><div style="background:#090c09;border:1px solid #2b3429;border-radius:12px;padding:20px;text-align:center;font-size:32px;letter-spacing:8px;font-weight:bold;color:#c6ff00">${code}</div><p style="color:#b8c0b4">El código caduca en 10 minutos. Si no solicitaste esta verificación, ignora este mensaje.</p>`);
+    await sendTransactionalEmail({ to: email, subject: 'Tu código de verificación STRIX', html });
+    res.json({ success: true, message: 'Código enviado. Revisa tu correo.' });
+  } catch (err) { console.error('[Email verification]', err.message); res.status(503).json({ success: false, message: 'No se pudo enviar el código. Comprueba la configuración de correo.' }); }
+});
+
+app.post('/api/auth/verify-code', verifyLimiter, async (req, res) => {
+  const email = cleanEmail(req.body?.email);
+  const code = String(req.body?.code || '').trim();
+  const record = await EmailVerification.findOne({ email });
+  if (!record || record.expiresAt < new Date() || record.attempts >= 5) return res.status(400).json({ success: false, message: 'El código ha caducado o ya no es válido.' });
+  if (!/^\d{6}$/.test(code) || hashSecret(code) !== record.codeHash) {
+    record.attempts += 1; await record.save();
+    return res.status(400).json({ success: false, message: 'El código introducido no es correcto.' });
+  }
+  record.verifiedAt = new Date(); await record.save();
+  res.json({ success: true, message: 'Correo verificado correctamente.' });
+});
+
+app.post('/api/auth/forgot-password', authLimiter, async (req, res) => {
+  try {
+    const email = cleanEmail(req.body?.email);
+    if (!validEmail(email)) return res.status(400).json({ success: false, message: 'Introduce un correo válido.' });
+    const user = await UserAuth.findOne({ email, active: true });
+    // Respuesta uniforme para no revelar si una dirección está registrada.
+    if (user) {
+      const token = crypto.randomBytes(32).toString('hex');
+      await PasswordReset.updateMany({ userId: user._id, usedAt: null }, { $set: { usedAt: new Date() } });
+      await PasswordReset.create({ userId: user._id, tokenHash: hashSecret(token), expiresAt: new Date(Date.now() + 30 * 60 * 1000) });
+      const resetUrl = `${(process.env.FRONTEND_BASE_URL || 'https://strixstore.com').replace(/\/$/, '')}/reset-password.html?token=${encodeURIComponent(token)}`;
+      const html = brandedEmail('Restablece tu contraseña', `<p style="color:#b8c0b4;line-height:1.6">Recibimos una solicitud para cambiar la contraseña de tu cuenta STRIX.</p><p><a href="${escapeHtml(resetUrl)}" style="display:inline-block;background:#c6ff00;color:#090b09;padding:14px 22px;border-radius:8px;text-decoration:none;font-weight:bold">RESTABLECER CONTRASEÑA</a></p><p style="color:#b8c0b4">Este enlace caduca en 30 minutos. Si no solicitaste el cambio, ignora este correo.</p>`);
+      await sendTransactionalEmail({ to: email, subject: 'Restablece tu contraseña STRIX', html });
+    }
+    res.json({ success: true, message: 'Si existe una cuenta con ese correo, recibirás instrucciones para restablecer la contraseña.' });
+  } catch (err) { console.error('[Password reset request]', err.message); res.status(503).json({ success: false, message: 'No se pudo procesar la solicitud.' }); }
+});
+
+app.post('/api/auth/reset-password', authLimiter, async (req, res) => {
+  const token = String(req.body?.token || '');
+  const password = String(req.body?.password || '');
+  if (token.length < 32 || password.length < 8 || password.length > 100) return res.status(400).json({ success: false, message: 'Enlace o contraseña no válidos. La contraseña debe tener al menos 8 caracteres.' });
+  const reset = await PasswordReset.findOne({ tokenHash: hashSecret(token), usedAt: null, expiresAt: { $gt: new Date() } });
+  if (!reset) return res.status(400).json({ success: false, message: 'El enlace ha caducado o ya fue utilizado.' });
+  const passwordHash = await bcrypt.hash(password, 12);
+  await UserAuth.updateOne({ _id: reset.userId }, { $set: { passwordHash }, $unset: { password: 1 } });
+  reset.usedAt = new Date(); await reset.save();
+  res.json({ success: true, message: 'Contraseña actualizada. Ya puedes iniciar sesión.' });
+});
+
+app.post('/api/auth/register', authLimiter, async (req, res) => {
+  try {
+    const nombre = cleanText(req.body?.nombre, 100);
+    const email = cleanEmail(req.body?.email);
+    const telefono = cleanText(req.body?.telefono, 30);
+    const password = String(req.body?.password || '');
+    if (!nombre || !validEmail(email) || password.length < 8 || password.length > 100) {
+      return res.status(400).json({ success: false, message: 'Completa los datos. La contraseña debe tener al menos 8 caracteres.' });
+    }
+    if (await UserAuth.exists({ email })) return res.status(409).json({ success: false, message: 'Este correo ya está registrado.' });
+    const verifiedEmail = await EmailVerification.findOne({ email, verifiedAt: { $gt: new Date(Date.now() - 30 * 60 * 1000) }, expiresAt: { $gt: new Date() } });
+    if (!verifiedEmail) return res.status(403).json({ success: false, message: 'Primero verifica tu correo electrónico.' });
+    const passwordHash = await bcrypt.hash(password, 12);
+    const user = await UserAuth.create({ nombre, email, telefono, passwordHash });
+    await EmailVerification.deleteOne({ _id: verifiedEmail._id });
+    return res.status(201).json({ success: true, message: '¡Cuenta creada exitosamente!', token: signToken(user), user: publicUser(user) });
+  } catch (err) {
+    if (err.code === 11000) return res.status(409).json({ success: false, message: 'Este correo ya está registrado.' });
+    console.error('[Auth register]', err.message);
+    res.status(500).json({ success: false, message: 'Error interno al registrar usuario.' });
+  }
+});
+
+app.post('/api/auth/login', authLimiter, async (req, res) => {
+  try {
+    const email = cleanEmail(req.body?.email);
+    const password = String(req.body?.password || '');
+    if (!validEmail(email) || !password) return res.status(400).json({ success: false, message: 'Correo y contraseña son obligatorios.' });
+    const user = await UserAuth.findOne({ email }).select('+password +passwordHash');
+    if (!user || !user.active) return res.status(401).json({ success: false, message: 'Correo o contraseña incorrectos.' });
+    let ok = false;
+    if (user.passwordHash) ok = await bcrypt.compare(password, user.passwordHash);
+    else if (user.password) {
+      // Migración segura de usuarios antiguos: compara la clave heredada, la convierte a bcrypt y elimina el texto plano.
+      ok = user.password === password;
+      if (ok) {
+        user.passwordHash = await bcrypt.hash(password, 12);
+        user.password = undefined;
+        await user.save();
+      }
+    }
+    if (!ok) return res.status(401).json({ success: false, message: 'Correo o contraseña incorrectos.' });
+    return res.json({ success: true, token: signToken(user), user: publicUser(user) });
+  } catch (err) {
+    console.error('[Auth login]', err.message);
+    res.status(500).json({ success: false, message: 'Error al iniciar sesión.' });
+  }
+});
+
+app.post('/api/auth/google', authLimiter, async (req, res) => {
+  try {
+    const credential = req.body?.credential || req.body?.token;
+    if (!GOOGLE_CLIENT || !credential) return res.status(503).json({ success: false, message: 'El inicio de sesión con Google no está configurado.' });
+    const ticket = await GOOGLE_CLIENT.verifyIdToken({ idToken: credential, audience: GOOGLE_CLIENT_ID });
+    const payload = ticket.getPayload();
+    if (!payload?.email || !payload.email_verified || !payload.sub) return res.status(401).json({ success: false, message: 'La cuenta de Google no está verificada.' });
+    const email = cleanEmail(payload.email);
+    let user = await UserAuth.findOne({ email });
+    if (!user) {
+      user = await UserAuth.create({ nombre: cleanText(payload.name || 'Usuario STRIX', 100), email, googleId: payload.sub, foto: cleanText(payload.picture || '', 500) });
+    } else {
+      if (user.googleId && user.googleId !== payload.sub) return res.status(409).json({ success: false, message: 'Esta cuenta tiene un método de acceso distinto.' });
+      user.googleId = payload.sub;
+      if (payload.picture) user.foto = cleanText(payload.picture, 500);
+      await user.save();
+    }
+    if (!user.active) return res.status(403).json({ success: false, message: 'Esta cuenta está deshabilitada.' });
+    res.json({ success: true, token: signToken(user), user: publicUser(user) });
+  } catch (err) {
+    console.error('[Google Auth]', err.message);
+    res.status(401).json({ success: false, message: 'No se pudo verificar la cuenta de Google.' });
+  }
+});
+
+app.get('/api/auth/usuario', requireAuth, async (req, res) => res.json({ success: true, user: publicUser(req.user) }));
+app.get('/api/auth/me', requireAuth, async (req, res) => res.json({ success: true, user: publicUser(req.user) }));
+app.put('/api/auth/usuario', requireAuth, async (req, res) => {
+  const updates = {};
+  if (req.body?.nombre !== undefined) updates.nombre = cleanText(req.body.nombre, 100);
+  if (req.body?.telefono !== undefined) updates.telefono = cleanText(req.body.telefono, 30);
+  if (req.body?.foto !== undefined) updates.foto = cleanText(req.body.foto, 1000);
+  const user = await UserAuth.findByIdAndUpdate(req.user._id, { $set: updates }, { new: true, runValidators: true });
+  res.json({ success: true, user: publicUser(user) });
+});
+
+// Login específico de admin: el usuario debe tener role=admin. El primer admin se crea desde ADMIN_EMAIL/ADMIN_PASSWORD.
+app.post('/api/admin/auth/login', authLimiter, async (req, res) => {
+  const email = cleanEmail(req.body?.email);
+  const password = String(req.body?.password || '');
+  const user = await UserAuth.findOne({ email }).select('+password +passwordHash');
+  if (!user || !user.active || user.role !== 'admin') return res.status(401).json({ success: false, message: 'Credenciales de administrador incorrectas.' });
+  let ok = user.passwordHash ? await bcrypt.compare(password, user.passwordHash) : user.password === password;
+  if (!ok) return res.status(401).json({ success: false, message: 'Credenciales de administrador incorrectas.' });
+  if (!user.passwordHash && user.password) {
+    user.passwordHash = await bcrypt.hash(password, 12);
+    user.password = undefined;
+    await user.save();
+  }
+  res.json({ success: true, token: signToken(user), user: publicUser(user) });
+});
+
+// -----------------------------------------------------------------------------
+// PEDIDOS + PAGO MÓVIL. La referencia confirmada queda única en MongoDB.
+// -----------------------------------------------------------------------------
+async function resolveAuthoritativePaymentAmount(body) {
+  const allowClientAmount = String(process.env.ALLOW_CLIENT_AMOUNT_FOR_PAYMENT || 'false').toLowerCase() === 'true';
+  const productId = cleanText(body.productId || body.productoId, 100);
+  const packageType = cleanText(body.packageType || body.paquete || body.nombrePaquete, 160);
+  const packageId = cleanText(body.packageId || body.paqueteId, 100);
+  const quantity = Math.max(1, Math.min(99, Number(body.quantity || body.cantidad || 1)));
+  const product = productId ? await Product.findOne({ productId }).lean() : null;
+  const selectedPackage = product?.packages?.find(item => item.active !== false && (
+    (packageId && item.packageId === packageId) ||
+    (!packageId && packageType && item.name?.trim().toLowerCase() === packageType.toLowerCase())
+  ));
+
+  if (!selectedPackage || !Number.isFinite(Number(selectedPackage.priceBs)) || Number(selectedPackage.priceBs) <= 0) {
+    if (allowClientAmount) {
+      const amount = Number(body.amountBs ?? body.montoEsperado ?? body.monto ?? 0);
+      return Number.isFinite(amount) && amount > 0 ? { amountBs: amount, source: 'client_override', quantity } : null;
+    }
+    return null;
+  }
+
+  const subtotal = Number(selectedPackage.priceBs) * quantity;
+  let discount = 0;
+  const couponCode = cleanText(body.couponCode || body.cupon, 40).toUpperCase();
+  if (couponCode) {
+    const now = new Date();
+    const coupon = await Coupon.findOne({ code: couponCode, active: true }).lean();
+    const couponValid = coupon &&
+      (!coupon.startsAt || coupon.startsAt <= now) &&
+      (!coupon.expiresAt || coupon.expiresAt >= now) &&
+      (!coupon.usageLimit || coupon.usageLimit === 0 || coupon.usedCount < coupon.usageLimit) &&
+      (!coupon.productIds?.length || coupon.productIds.includes(productId));
+    if (!couponValid) return { error: 'El cupón ya no es válido para este pedido.' };
+    discount = subtotal * (coupon.discountPercent / 100);
+  }
+  return { amountBs: Math.max(0, Number((subtotal - discount).toFixed(2))), source: 'catalog', quantity, product, selectedPackage, couponCode, discountBs: Number(discount.toFixed(2)) };
+}
+
+function orderFieldsFromBody(body, user, ip, receiptImage = '') {
+  const email = cleanEmail(body.email || body.identifier || user?.email || '');
+  return {
+    orderId: makeOrderId(),
+    userId: user?._id || null,
+    identifier: email,
+    email,
+    phone: cleanText(body.telefono || body.phone, 30),
+    productId: cleanText(body.productId || body.productoId, 100),
+    productName: cleanText(body.productName || body.nombreProducto || body.producto, 160),
+    category: cleanText(body.category || body.categoria, 80),
+    uidFreeFire: cleanText(body.uidFreeFire || body.uid || body.idJugador, 30),
+    playerName: cleanText(body.playerName || body.nombreJugador, 100),
+    packageType: cleanText(body.packageType || body.paquete || body.nombrePaquete, 160),
+    quantity: Math.max(1, Math.min(99, Number(body.quantity || body.cantidad || 1))),
+    amountBs: Math.max(0, Number(body.amountBs ?? body.montoEsperado ?? body.monto ?? 0)),
+    discountBs: Math.max(0, Number(body.discountBs || 0)),
+    couponCode: cleanText(body.couponCode || body.cupon, 40).toUpperCase(),
+    reference: cleanText(body.reference || body.referencia, 6),
+    receiptImage,
+    paymentVerified: false,
+    status: 'Pendiente',
+    ipAddress: ip,
+    createdAt: new Date(),
+    updatedAt: new Date()
+  };
+}
+
+app.post('/api/pedidos', paymentLimiter, optionalAuth, async (req, res) => {
+  try {
+    const receipt = getReceipt(req);
+    const fields = orderFieldsFromBody(req.body || {}, req.user, req.clientIp, receipt);
+    if (!fields.email || !validEmail(fields.email)) return res.status(400).json({ success: false, error: 'Debes indicar un correo válido.' });
+    if (!fields.productId && !fields.productName) return res.status(400).json({ success: false, error: 'Falta identificar el producto.' });
+    if (!fields.packageType) return res.status(400).json({ success: false, error: 'Falta seleccionar el paquete.' });
+    if (!(fields.amountBs > 0)) return res.status(400).json({ success: false, error: 'El monto del pedido no es válido.' });
+    if (req.user && fields.email !== req.user.email) return res.status(403).json({ success: false, error: 'El correo del pedido debe coincidir con tu sesión.' });
+    const order = await Order.create(fields);
+    res.status(201).json({ success: true, orderId: order.orderId, message: 'Pedido recibido y enviado a revisión.', order });
+  } catch (err) {
+    console.error('[Pedidos] Error creando pedido:', err.message);
+    res.status(500).json({ success: false, error: 'No se pudo guardar el pedido.' });
+  }
+});
+
+app.post('/api/verificar-pago', paymentLimiter, optionalAuth, upload.single('comprobante'), async (req, res) => {
+  try {
+    if (!PAGO_MOVIL_SCRIPT_URL) return res.status(503).json({ ok: false, success: false, mensaje: 'La verificación de Pago Móvil no está configurada en el servidor.' });
+    const body = req.body || {};
+    const referenceRaw = String(body.referencia || body.reference || '').replace(/\D/g, '');
+    const reference = referenceRaw.slice(-6);
+    const amountString = String(body.montoEsperado || body.amountBs || body.monto || '').trim();
+    const amountBsSent = Number(amountString.replace(',', '.'));
+    if (!/^\d{6}$/.test(reference) || !Number.isFinite(amountBsSent) || amountBsSent <= 0) {
+      return res.status(400).json({ ok: false, success: false, mensaje: 'Indica los últimos seis dígitos de la referencia y un monto válido.' });
+    }
+    const pricing = await resolveAuthoritativePaymentAmount(body);
+    if (pricing?.error) return res.status(400).json({ ok: false, success: false, mensaje: pricing.error });
+    if (!pricing) return res.status(409).json({ ok: false, success: false, mensaje: 'El precio de este paquete aún no está configurado en el catálogo seguro de STRIX. El administrador debe registrar su precio en Bs antes de aceptar verificaciones automáticas.' });
+    const amountBs = Number(pricing.amountBs.toFixed(2));
+    if (Math.abs(amountBsSent - amountBs) > 0.01) {
+      return res.status(400).json({ ok: false, success: false, mensaje: `El monto no coincide con el precio oficial del paquete. Total esperado: Bs ${amountBs.toFixed(2)}.` });
+    }
+    const alreadyUsed = await PaymentReference.findOne({ reference }).lean();
+    if (alreadyUsed) return res.status(409).json({ ok: false, success: false, mensaje: 'Esta referencia ya fue utilizada.' });
+
+    const verifyUrl = new URL(PAGO_MOVIL_SCRIPT_URL);
+    verifyUrl.searchParams.set('ref', reference);
+    verifyUrl.searchParams.set('monto', amountString);
+    const response = await fetch(verifyUrl, { signal: AbortSignal.timeout(15000), redirect: 'follow' });
+    if (!response.ok) return res.status(502).json({ ok: false, success: false, mensaje: 'El verificador de Pago Móvil no respondió correctamente.' });
+    let providerData;
+    try { providerData = await response.json(); }
+    catch (_) { return res.status(502).json({ ok: false, success: false, mensaje: 'El verificador devolvió una respuesta no válida.' }); }
+    if (providerData?.ok !== true) {
+      return res.status(400).json({ ok: false, success: false, mensaje: cleanText(providerData?.mensaje || providerData?.message || 'No se encontró un pago válido con esos datos.', 250), provider: providerData });
+    }
+
+    const receipt = getReceipt(req);
+    const fields = orderFieldsFromBody({ ...body, reference, amountBs, quantity: pricing.quantity, discountBs: pricing.discountBs || 0 }, req.user, req.clientIp, receipt);
+    if (!fields.email || !validEmail(fields.email)) return res.status(400).json({ ok: false, success: false, mensaje: 'Debes indicar un correo válido.' });
+    if (!fields.productId && !fields.productName) return res.status(400).json({ ok: false, success: false, mensaje: 'Falta identificar el producto.' });
+    if (!fields.packageType) return res.status(400).json({ ok: false, success: false, mensaje: 'Falta seleccionar el paquete.' });
+    if (req.user && fields.email !== req.user.email) return res.status(403).json({ ok: false, success: false, mensaje: 'El correo debe coincidir con tu sesión.' });
+
+    fields.paymentVerified = true;
+    if (pricing.source === 'catalog') fields.couponCode = pricing.couponCode || '';
+    fields.paymentVerification = { provider: 'Google Apps Script', verifiedAt: new Date(), response: providerData };
+    const order = await Order.create(fields);
+    try {
+      await PaymentReference.create({ reference, amountBs, orderId: order.orderId, phone: fields.phone, providerResponse: providerData });
+    } catch (duplicateErr) {
+      await Order.findByIdAndDelete(order._id);
+      if (duplicateErr.code === 11000) return res.status(409).json({ ok: false, success: false, mensaje: 'Esta referencia acaba de ser registrada por otro pedido.' });
+      throw duplicateErr;
+    }
+    if (pricing.couponCode) {
+      const now = new Date();
+      const couponUpdate = await Coupon.findOneAndUpdate({
+        code: pricing.couponCode, active: true,
+        $and: [
+          { $or: [{ startsAt: null }, { startsAt: { $lte: now } }] },
+          { $or: [{ expiresAt: null }, { expiresAt: { $gte: now } }] },
+          { $or: [{ usageLimit: 0 }, { $expr: { $lt: ['$usedCount', '$usageLimit'] } }] },
+          { $or: [{ productIds: { $size: 0 } }, { productIds: fields.productId }] }
+        ]
+      }, { $inc: { usedCount: 1 } }, { new: true });
+      if (!couponUpdate) console.warn(`[Cupón] El pago ${order.orderId} fue confirmado, pero no se pudo contabilizar el uso del cupón ${pricing.couponCode}. Revisar desde el panel.`);
+    }
+    console.log(`[Pago Móvil] Pago verificado. Pedido ${order.orderId}; referencia ${reference}; monto Bs ${amountBs}.`);
+    res.json({ ok: true, success: true, mensaje: 'Pago verificado. Tu pedido fue enviado a STRIX.', orderId: order.orderId, order });
+  } catch (err) {
+    if (err instanceof multer.MulterError) return res.status(400).json({ ok: false, success: false, mensaje: 'El comprobante supera el tamaño permitido de 5 MB.' });
+    console.error('[Pago Móvil] Error:', err.message);
+    res.status(500).json({ ok: false, success: false, mensaje: 'No se pudo completar la verificación del pago.' });
+  }
+});
+
+app.get(['/api/pedidos', '/api/compras'], requireAuth, async (req, res) => {
+  try {
+    const query = { $or: [{ userId: req.user._id }, { identifier: req.user.email }] };
+    if (req.query.orderId) query.orderId = cleanText(req.query.orderId, 60);
+    const orders = await Order.find(query).sort({ createdAt: -1 }).limit(100).lean();
+    res.json({ success: true, compras: orders, orders });
+  } catch (err) { res.status(500).json({ success: false, error: 'Error al consultar compras.' }); }
+});
+
+// -----------------------------------------------------------------------------
+// EMAIL DE PEDIDO COMPLETADO (Resend). Si faltan variables, el pedido se guarda
+// normalmente y el panel puede reintentar el envío cuando se configure el correo.
+// -----------------------------------------------------------------------------
+function escapeHtml(value) {
+  return String(value ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+}
+async function sendOrderCompletedEmail(order) {
+  if (!RESEND_API_KEY || !EMAIL_FROM || !order.email) {
+    await Order.updateOne({ _id: order._id }, { $set: { 'emailDelivery.status': 'not_configured', 'emailDelivery.lastError': 'Configura RESEND_API_KEY y EMAIL_FROM.' } });
+    return { sent: false, reason: 'not_configured' };
+  }
+  const logo = EMAIL_LOGO_URL ? `<img src="${escapeHtml(EMAIL_LOGO_URL)}" alt="STRIX" style="max-width:150px;max-height:55px;object-fit:contain">` : '<strong style="font-size:26px;letter-spacing:2px;color:#fff">STRI<span style="color:#c6ff00">X</span></strong>';
+  const html = `<!doctype html><html><body style="margin:0;background:#090b09;color:#f4f6f1;font-family:Arial,sans-serif;padding:32px 12px"><div style="max-width:560px;margin:auto;background:#111511;border:1px solid #293029;border-radius:16px;overflow:hidden"><div style="padding:28px 28px 18px">${logo}</div><div style="height:3px;background:#c6ff00"></div><div style="padding:30px 28px"><h1 style="font-size:23px;margin:0 0 12px">¡Tu pedido fue procesado exitosamente!</h1><p style="color:#b8c0b4;line-height:1.6">Gracias por comprar en STRIX Store. Tu pedido ha sido marcado como completado.</p><div style="background:#090c09;border:1px solid #2b3429;border-radius:12px;padding:18px;margin:22px 0"><p style="margin:5px 0;color:#bbc4b6">Pedido: <strong style="color:#fff">${escapeHtml(order.orderId)}</strong></p><p style="margin:5px 0;color:#bbc4b6">Producto: <strong style="color:#fff">${escapeHtml(order.productName || order.category || 'Producto digital')}</strong></p><p style="margin:5px 0;color:#bbc4b6">Paquete: <strong style="color:#fff">${escapeHtml(order.packageType)}</strong></p><p style="margin:5px 0;color:#bbc4b6">Total: <strong style="color:#c6ff00">Bs ${Number(order.amountBs || 0).toLocaleString('es-VE')}</strong></p></div><p style="color:#b8c0b4;line-height:1.6">Agradecemos tu confianza. ¡Esperamos verte de nuevo!</p><p style="margin-top:28px;font-weight:bold">STRIX Store</p></div></div></body></html>`;
+  try {
+    const response = await fetch('https://api.resend.com/emails', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${RESEND_API_KEY}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ from: EMAIL_FROM, to: [order.email], subject: 'Tu pedido STRIX fue completado', html }),
+      signal: AbortSignal.timeout(15000)
+    });
+    const result = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(result.message || `Resend respondió ${response.status}`);
+    await Order.updateOne({ _id: order._id }, { $set: { 'emailDelivery.status': 'sent', 'emailDelivery.sentAt': new Date(), 'emailDelivery.lastError': '' } });
+    return { sent: true };
+  } catch (err) {
+    await Order.updateOne({ _id: order._id }, { $set: { 'emailDelivery.status': 'error', 'emailDelivery.lastError': cleanText(err.message, 400) } });
+    console.error('[Email] No se pudo enviar el correo:', err.message);
+    return { sent: false, reason: err.message };
+  }
+}
+
+// Actualización transaccional: evita duplicar puntos si se marca completado más de una vez.
+app.get('/api/admin/pedidos', ...adminOnly, async (req, res) => {
+  const orders = await Order.find().sort({ createdAt: -1 }).limit(500).lean();
+  res.json(orders);
+});
+app.put('/api/admin/pedidos/:id', ...adminOnly, async (req, res) => {
+  const status = cleanText(req.body?.status, 30);
+  if (!['Completado', 'Cancelado', 'Pendiente'].includes(status)) return res.status(400).json({ success: false, error: 'Estado no válido.' });
+  if (!validObjectId(req.params.id)) return res.status(400).json({ success: false, error: 'ID de pedido no válido.' });
+  const session = await mongoose.startSession();
+  let updatedOrder = null;
+  let newlyCompleted = false;
+  try {
+    await session.withTransaction(async () => {
+      const order = await Order.findById(req.params.id).session(session);
+      if (!order) throw Object.assign(new Error('Pedido no encontrado.'), { statusCode: 404 });
+      const previousStatus = order.status;
+      order.status = status;
+      order.updatedAt = new Date();
+      if (status === 'Completado' && previousStatus !== 'Completado') {
+        newlyCompleted = true;
+        const email = cleanEmail(order.identifier || order.email);
+        if (email) await UserAuth.updateOne({ email }, { $inc: { totalCompras: 1 } }, { session });
+        if (!order.pointsAwarded && order.amountBs > 0 && email) {
+          const product = order.productId ? await Product.findOne({ productId: order.productId }).session(session).lean() : null;
+          const rate = product && product.pointsPer100Bs !== null && product.pointsPer100Bs !== undefined ? product.pointsPer100Bs : DEFAULT_POINTS_PER_100_BS;
+          const points = Math.max(0, Math.floor((Number(order.amountBs) / 100) * Number(rate || 0)));
+          const user = await UserAuth.findOne({ email }).session(session);
+          if (user && points > 0) {
+            user.points = Math.max(0, Number(user.points || 0)) + points;
+            await user.save({ session });
+            await PointsLedger.create([{ userId: user._id, email, amount: points, type: 'purchase', description: `Puntos por el pedido ${order.orderId}`, orderId: order.orderId }], { session });
+          }
+          order.pointsAwarded = true;
+        }
+      }
+      await order.save({ session });
+      updatedOrder = order.toObject();
+    });
+  } catch (err) {
+    if (err.statusCode === 404) return res.status(404).json({ success: false, error: err.message });
+    console.error('[Admin orders] Error:', err.message);
+    return res.status(500).json({ success: false, error: 'No se pudo actualizar el pedido.' });
+  } finally { await session.endSession(); }
+  if (newlyCompleted && updatedOrder) await sendOrderCompletedEmail(updatedOrder);
+  const fresh = await Order.findById(req.params.id).lean();
+  res.json({ success: true, message: 'Pedido actualizado.', updatedOrder: fresh });
+});
+app.delete('/api/admin/pedidos/:id', ...adminOnly, async (req, res) => {
+  if (!validObjectId(req.params.id)) return res.status(400).json({ success: false, error: 'ID no válido.' });
+  const deleted = await Order.findByIdAndDelete(req.params.id);
+  if (!deleted) return res.status(404).json({ success: false, error: 'Pedido no encontrado.' });
+  res.json({ success: true, message: 'Pedido eliminado.' });
+});
+app.post('/api/admin/pedidos/:id/reintentar-correo', ...adminOnly, async (req, res) => {
+  if (!validObjectId(req.params.id)) return res.status(400).json({ success: false, error: 'ID no válido.' });
+  const order = await Order.findById(req.params.id);
+  if (!order) return res.status(404).json({ success: false, error: 'Pedido no encontrado.' });
+  if (order.status !== 'Completado') return res.status(400).json({ success: false, error: 'El pedido debe estar completado.' });
+  const result = await sendOrderCompletedEmail(order);
+  res.json({ success: result.sent, emailDelivery: (await Order.findById(order._id).lean()).emailDelivery, error: result.reason || null });
+});
+
+// -----------------------------------------------------------------------------
+// STRIX POINTS - saldo, movimientos, ajustes y reglas por producto
+// -----------------------------------------------------------------------------
+app.get('/api/points/me', requireAuth, async (req, res) => {
+  const movements = await PointsLedger.find({ userId: req.user._id }).sort({ createdAt: -1 }).limit(100).lean();
+  res.json({ success: true, points: req.user.points || 0, movements });
+});
+app.get('/api/strix-points', requireAuth, async (req, res) => {
+  const movements = await PointsLedger.find({ userId: req.user._id }).sort({ createdAt: -1 }).limit(100).lean();
+  res.json({ success: true, points: req.user.points || 0, movements });
+});
+app.get('/api/points/rewards', async (req, res) => {
+  const rewards = await PointsReward.find({ active: true }).sort({ pointsCost: 1 }).lean();
+  res.json({ success: true, rewards });
+});
+app.get('/api/points/redemptions', requireAuth, async (req, res) => {
+  const redemptions = await PointsRedemption.find({ userId: req.user._id }).sort({ createdAt: -1 }).limit(100).lean();
+  res.json({ success: true, redemptions });
+});
+app.post('/api/points/redeem/:rewardId', requireAuth, async (req, res) => {
+  const session = await mongoose.startSession();
+  let redemption = null;
+  try {
+    await session.withTransaction(async () => {
+      const reward = await PointsReward.findOne({ rewardId: cleanText(req.params.rewardId, 100), active: true }).session(session);
+      if (!reward) throw Object.assign(new Error('La recompensa no está disponible.'), { statusCode: 404 });
+      const user = await UserAuth.findById(req.user._id).session(session);
+      if (!user || user.points < reward.pointsCost) throw Object.assign(new Error('No tienes puntos suficientes.'), { statusCode: 400 });
+      if (reward.stock === 0) throw Object.assign(new Error('La recompensa está agotada.'), { statusCode: 409 });
+      user.points -= reward.pointsCost;
+      await user.save({ session });
+      if (reward.stock >= 0) { reward.stock -= 1; await reward.save({ session }); }
+      const redemptionCode = `STRIX-R-${crypto.randomBytes(5).toString('hex').toUpperCase()}`;
+      redemption = (await PointsRedemption.create([{ redemptionCode, rewardId: reward.rewardId, rewardName: reward.name, userId: user._id, email: user.email, pointsSpent: reward.pointsCost }], { session }))[0];
+      await PointsLedger.create([{ userId: user._id, email: user.email, amount: -reward.pointsCost, type: 'redeem', description: `Canje: ${reward.name}`, orderId: '' }], { session });
+    });
+  } catch (err) { return res.status(err.statusCode || 500).json({ success: false, error: err.message || 'No se pudo completar el canje.' }); }
+  finally { await session.endSession(); }
+  res.json({ success: true, redemption });
+});
+app.get('/api/admin/points/redemptions', ...adminOnly, async (req, res) => {
+  const redemptions = await PointsRedemption.find().sort({ createdAt: -1 }).limit(500).lean();
+  res.json({ success: true, redemptions });
+});
+app.patch('/api/admin/points/redemptions/:id', ...adminOnly, async (req, res) => {
+  if (!validObjectId(req.params.id)) return res.status(400).json({ success: false, error: 'ID no válido.' });
+  const status = cleanText(req.body?.status, 30);
+  if (!['Pendiente', 'Entregado', 'Cancelado'].includes(status)) return res.status(400).json({ success: false, error: 'Estado no válido.' });
+  const updated = await PointsRedemption.findByIdAndUpdate(req.params.id, { $set: { status, updatedAt: new Date() } }, { new: true });
+  if (!updated) return res.status(404).json({ success: false, error: 'Canje no encontrado.' });
+  res.json({ success: true, redemption: updated });
+});
+app.get('/api/admin/points/rewards', ...adminOnly, async (req, res) => {
+  const rewards = await PointsReward.find().sort({ createdAt: -1 }).lean();
+  res.json({ success: true, rewards });
+});
+app.post('/api/admin/points/rewards', ...adminOnly, async (req, res) => {
+  const rewardId = cleanText(req.body?.rewardId || `reward-${crypto.randomBytes(4).toString('hex')}`, 100);
+  const name = cleanText(req.body?.name, 140);
+  const pointsCost = Number(req.body?.pointsCost);
+  if (!name || !Number.isInteger(pointsCost) || pointsCost < 1) return res.status(400).json({ success: false, error: 'Nombre o coste de puntos no válido.' });
+  const reward = await PointsReward.create({ ...req.body, rewardId, name, pointsCost });
+  res.status(201).json({ success: true, reward });
+});
+app.put('/api/admin/points/rewards/:rewardId', ...adminOnly, async (req, res) => {
+  const allowed = ['name', 'description', 'pointsCost', 'type', 'stock', 'active'];
+  const updates = {};
+  for (const key of allowed) if (req.body?.[key] !== undefined) updates[key] = req.body[key];
+  updates.updatedAt = new Date();
+  const reward = await PointsReward.findOneAndUpdate({ rewardId: cleanText(req.params.rewardId, 100) }, { $set: updates }, { new: true, runValidators: true });
+  if (!reward) return res.status(404).json({ success: false, error: 'Recompensa no encontrada.' });
+  res.json({ success: true, reward });
+});
+app.delete('/api/admin/points/rewards/:rewardId', ...adminOnly, async (req, res) => {
+  const deleted = await PointsReward.findOneAndDelete({ rewardId: cleanText(req.params.rewardId, 100) });
+  if (!deleted) return res.status(404).json({ success: false, error: 'Recompensa no encontrada.' });
+  res.json({ success: true });
+});
+app.get('/api/admin/points/users', ...adminOnly, async (req, res) => {
+  const users = await UserAuth.find().select('nombre email points totalCompras createdAt').sort({ points: -1 }).limit(300).lean();
+  res.json({ success: true, users });
+});
+app.post('/api/admin/points/adjust', ...adminOnly, async (req, res) => {
+  const email = cleanEmail(req.body?.email);
+  const amount = Math.trunc(Number(req.body?.amount));
+  const description = cleanText(req.body?.description || 'Ajuste administrativo', 200);
+  if (!validEmail(email) || !Number.isInteger(amount) || amount === 0 || Math.abs(amount) > 100000) return res.status(400).json({ success: false, error: 'Datos de ajuste no válidos.' });
+  const session = await mongoose.startSession();
+  let user;
+  try {
+    await session.withTransaction(async () => {
+      user = await UserAuth.findOne({ email }).session(session);
+      if (!user) throw Object.assign(new Error('Usuario no encontrado.'), { statusCode: 404 });
+      if (user.points + amount < 0) throw Object.assign(new Error('El saldo no puede quedar negativo.'), { statusCode: 400 });
+      user.points += amount;
+      await user.save({ session });
+      await PointsLedger.create([{ userId: user._id, email, amount, type: 'adjustment', description }], { session });
+    });
+  } catch (err) { return res.status(err.statusCode || 500).json({ success: false, error: err.message }); }
+  finally { await session.endSession(); }
+  res.json({ success: true, points: user.points });
+});
+app.put('/api/admin/points/rules/:productId', ...adminOnly, async (req, res) => {
+  const rate = Number(req.body?.pointsPer100Bs);
+  if (!Number.isFinite(rate) || rate < 0 || rate > 1000) return res.status(400).json({ success: false, error: 'La tasa de puntos no es válida.' });
+  const product = await Product.findOneAndUpdate({ productId: cleanText(req.params.productId, 100) }, { $set: { pointsPer100Bs: rate, updatedAt: new Date() } }, { new: true });
+  if (!product) return res.status(404).json({ success: false, error: 'Producto no encontrado en el catálogo.' });
+  res.json({ success: true, productId: product.productId, pointsPer100Bs: rate });
+});
+
+// Favoritos del usuario: se guardan en MongoDB, no en localStorage.
+app.get('/api/favoritos', requireAuth, async (req, res) => {
+  res.json({ success: true, favorites: req.user.favoriteProductIds || [] });
+});
+app.post('/api/favoritos/:productId', requireAuth, async (req, res) => {
+  const productId = cleanText(req.params.productId, 100);
+  if (!productId) return res.status(400).json({ success: false, error: 'Producto no válido.' });
+  const exists = (req.user.favoriteProductIds || []).includes(productId);
+  if (!exists) req.user.favoriteProductIds.push(productId);
+  await req.user.save();
+  res.json({ success: true, favorites: req.user.favoriteProductIds });
+});
+app.delete('/api/favoritos/:productId', requireAuth, async (req, res) => {
+  req.user.favoriteProductIds = (req.user.favoriteProductIds || []).filter(id => id !== cleanText(req.params.productId, 100));
+  await req.user.save();
+  res.json({ success: true, favorites: req.user.favoriteProductIds });
+});
+
+// -----------------------------------------------------------------------------
+// COMENTARIOS / VALORACIONES. Una reseña por usuario y producto, solo con compra completada.
+// -----------------------------------------------------------------------------
+app.get('/api/productos/:productId/comentarios', async (req, res) => {
+  const productId = cleanText(req.params.productId, 100);
+  const reviews = await Review.find({ productId }).sort({ createdAt: -1 }).limit(100).lean();
+  const average = reviews.length ? reviews.reduce((sum, item) => sum + item.rating, 0) / reviews.length : 0;
+  res.json({ success: true, comments: reviews, reviews, average: Number(average.toFixed(2)), count: reviews.length });
+});
+app.get('/api/comentarios', async (req, res) => {
+  const productId = cleanText(req.query.productId, 100);
+  if (!productId) return res.status(400).json({ success: false, error: 'Falta productId.' });
+  const reviews = await Review.find({ productId }).sort({ createdAt: -1 }).limit(100).lean();
+  res.json({ success: true, comments: reviews, reviews });
+});
+app.post('/api/productos/:productId/comentarios', requireAuth, async (req, res) => {
+  const productId = cleanText(req.params.productId, 100);
+  const rating = Number(req.body?.rating || req.body?.stars);
+  const comment = cleanText(req.body?.comment || req.body?.text, 1200);
+  if (!productId || !Number.isInteger(rating) || rating < 1 || rating > 5 || comment.length < 3) return res.status(400).json({ success: false, error: 'Escribe un comentario y selecciona de 1 a 5 estrellas.' });
+  const purchased = await Order.exists({ userId: req.user._id, productId, status: 'Completado' });
+  if (!purchased) return res.status(403).json({ success: false, error: 'Debes tener una compra completada de este producto para comentarlo.' });
+  try {
+    const review = await Review.create({ productId, userId: req.user._id, userName: req.user.nombre, avatarUrl: req.user.foto || '', rating, comment });
+    res.status(201).json({ success: true, review });
+  } catch (err) {
+    if (err.code === 11000) return res.status(409).json({ success: false, error: 'Ya publicaste una valoración para este producto.' });
+    throw err;
+  }
+});
+app.delete('/api/admin/comentarios/:id', ...adminOnly, async (req, res) => {
+  if (!validObjectId(req.params.id)) return res.status(400).json({ success: false, error: 'ID no válido.' });
+  await Review.findByIdAndDelete(req.params.id);
+  res.json({ success: true });
+});
+app.get('/api/admin/comentarios', ...adminOnly, async (req, res) => {
+  const reviews = await Review.find().sort({ createdAt: -1 }).limit(300).lean();
+  res.json({ success: true, reviews });
+});
+
+// -----------------------------------------------------------------------------
+// CATÁLOGO Y MANTENIMIENTO: el panel admin puede gestionar la ficha de cada producto.
+// -----------------------------------------------------------------------------
+app.get('/api/catalogo', async (req, res) => {
+  const products = await Product.find({ active: true }).sort({ popular: -1, name: 1 }).lean();
+  res.json({ success: true, products });
+});
+app.get('/api/admin/catalogo', ...adminOnly, async (req, res) => {
+  const products = await Product.find().sort({ name: 1 }).lean();
+  res.json({ success: true, products });
+});
+app.post('/api/admin/catalogo', ...adminOnly, async (req, res) => {
+  const productId = cleanText(req.body?.productId, 100).toLowerCase();
+  const name = cleanText(req.body?.name, 160);
+  if (!productId || !name) return res.status(400).json({ success: false, error: 'productId y name son obligatorios.' });
+  const product = await Product.create({ ...req.body, productId, name, updatedAt: new Date() });
+  res.status(201).json({ success: true, product });
+});
+app.put('/api/admin/catalogo/:productId', ...adminOnly, async (req, res) => {
+  const allowed = ['name', 'description', 'category', 'image', 'coverImage', 'rating', 'sales', 'popular', 'active', 'maintenance', 'pointsPer100Bs', 'packages'];
+  const updates = {};
+  for (const key of allowed) if (req.body?.[key] !== undefined) updates[key] = req.body[key];
+  updates.updatedAt = new Date();
+  const product = await Product.findOneAndUpdate({ productId: cleanText(req.params.productId, 100) }, { $set: updates }, { new: true, runValidators: true });
+  if (!product) return res.status(404).json({ success: false, error: 'Producto no encontrado.' });
+  res.json({ success: true, product });
+});
+app.delete('/api/admin/catalogo/:productId', ...adminOnly, async (req, res) => {
+  const product = await Product.findOneAndDelete({ productId: cleanText(req.params.productId, 100) });
+  if (!product) return res.status(404).json({ success: false, error: 'Producto no encontrado.' });
+  res.json({ success: true });
+});
+
+// Mantiene compatibilidad con las rutas de estado de juegos del backend anterior.
+app.get('/api/games-status', async (req, res) => {
+  const games = await GameStatus.find().lean();
+  const status = {};
+  games.forEach(game => { status[game.gameId] = game.maintenance; });
+  res.json({ success: true, status });
+});
+app.get('/api/admin/games-status', ...adminOnly, async (req, res) => {
+  const games = await GameStatus.find().sort({ name: 1 }).lean();
+  res.json({ success: true, games });
+});
+app.put('/api/admin/games-status/:gameId', ...adminOnly, async (req, res) => {
+  const updated = await GameStatus.findOneAndUpdate({ gameId: cleanText(req.params.gameId, 100) }, { $set: { maintenance: !!req.body?.maintenance, updatedAt: new Date() } }, { new: true });
+  if (!updated) return res.status(404).json({ success: false, error: 'Juego no encontrado.' });
+  await Product.updateOne({ productId: updated.gameId }, { $set: { maintenance: updated.maintenance } });
+  res.json({ success: true, game: updated });
+});
+
+// -----------------------------------------------------------------------------
+// CUPONES
+// -----------------------------------------------------------------------------
+app.post('/api/cupones/validar', async (req, res) => {
+  const code = cleanText(req.body?.code, 40).toUpperCase();
+  const amountBs = Number(req.body?.amountBs || 0);
+  const productId = cleanText(req.body?.productId, 100);
+  if (!code || !Number.isFinite(amountBs) || amountBs <= 0) return res.status(400).json({ success: false, error: 'Código o monto no válido.' });
+  const coupon = await Coupon.findOne({ code, active: true }).lean();
+  const now = new Date();
+  if (!coupon || (coupon.startsAt && coupon.startsAt > now) || (coupon.expiresAt && coupon.expiresAt < now) || (coupon.usageLimit > 0 && coupon.usedCount >= coupon.usageLimit) || (coupon.productIds.length && !coupon.productIds.includes(productId))) {
+    return res.status(404).json({ success: false, valid: false, error: 'Cupón no válido o vencido.' });
+  }
+  const discountBs = Math.round(amountBs * coupon.discountPercent) / 100;
+  res.json({ success: true, valid: true, code, discountPercent: coupon.discountPercent, discountBs, totalBs: Math.max(0, amountBs - discountBs) });
+});
+app.get('/api/admin/cupones', ...adminOnly, async (req, res) => {
+  const coupons = await Coupon.find().sort({ createdAt: -1 }).lean();
+  res.json({ success: true, coupons });
+});
+app.post('/api/admin/cupones', ...adminOnly, async (req, res) => {
+  const code = cleanText(req.body?.code, 40).toUpperCase();
+  const discountPercent = Number(req.body?.discountPercent);
+  if (!code || !Number.isFinite(discountPercent) || discountPercent < 1 || discountPercent > 100) return res.status(400).json({ success: false, error: 'Código o descuento no válido.' });
+  const coupon = await Coupon.create({ ...req.body, code, discountPercent });
+  res.status(201).json({ success: true, coupon });
+});
+app.put('/api/admin/cupones/:id', ...adminOnly, async (req, res) => {
+  if (!validObjectId(req.params.id)) return res.status(400).json({ success: false, error: 'ID no válido.' });
+  const allowed = ['discountPercent', 'active', 'usageLimit', 'expiresAt', 'startsAt', 'productIds'];
+  const updates = {};
+  for (const key of allowed) if (req.body?.[key] !== undefined) updates[key] = req.body[key];
+  const coupon = await Coupon.findByIdAndUpdate(req.params.id, { $set: updates }, { new: true, runValidators: true });
+  if (!coupon) return res.status(404).json({ success: false, error: 'Cupón no encontrado.' });
+  res.json({ success: true, coupon });
+});
+app.delete('/api/admin/cupones/:id', ...adminOnly, async (req, res) => {
+  if (!validObjectId(req.params.id)) return res.status(400).json({ success: false, error: 'ID no válido.' });
+  await Coupon.findByIdAndDelete(req.params.id);
+  res.json({ success: true });
+});
+
+// -----------------------------------------------------------------------------
+// CÓDIGOS DE CANJE - rutas compatibles con el backend anterior.
+// -----------------------------------------------------------------------------
+app.post('/api/redeem/verificar', async (req, res) => {
+  const code = cleanText(req.body?.code, 80).toUpperCase();
+  if (!code) return res.status(400).json({ success: false, message: 'Falta el código.' });
+  const doc = await RedeemCode.findOne({ code }).lean();
+  if (!doc) return res.status(404).json({ success: false, message: 'El código no existe.' });
+  if (doc.used) return res.status(409).json({ success: false, message: 'El código ya fue utilizado.' });
+  res.json({ success: true, game: doc.game, packageType: doc.packageType });
+});
+app.post('/api/redeem/canjear', optionalAuth, async (req, res) => {
+  const code = cleanText(req.body?.code, 80).toUpperCase();
+  const uid = cleanText(req.body?.uid, 30);
+  if (!code) return res.status(400).json({ success: false, message: 'Falta el código.' });
+  const doc = await RedeemCode.findOne({ code }).lean();
+  if (!doc) return res.status(404).json({ success: false, message: 'El código no existe.' });
+  if (doc.used) return res.status(409).json({ success: false, message: 'El código ya fue utilizado.' });
+  const isFreeFire = doc.game.toLowerCase() === 'free fire';
+  if (isFreeFire && !/^\d{6,20}$/.test(uid)) return res.status(400).json({ success: false, message: 'UID no válido.' });
+  if (isFreeFire) {
+    const cooldown = await RedeemCooldown.findOne({ uid }).lean();
+    if (cooldown) {
+      const remaining = 60 * 60 * 1000 - (Date.now() - new Date(cooldown.lastRedeemTime).getTime());
+      if (remaining > 0) return res.status(429).json({ success: false, message: `Debes esperar ${Math.ceil(remaining / 60000)} minuto(s) para volver a canjear con este UID.` });
+    }
+  }
+  const userInfo = req.user ? req.user.nombre : cleanText(req.body?.playerName || req.body?.email || req.body?.phone || req.body?.contacto || 'Sin contacto', 160);
+  const used = await RedeemCode.findOneAndUpdate({ code, used: false }, { $set: { used: true, usedByUid: isFreeFire ? uid : 'Giftcard Entregada', usedByName: isFreeFire ? userInfo : userInfo, usedByEmail: req.user?.email || cleanEmail(req.body?.email) } }, { new: true });
+  if (!used) return res.status(409).json({ success: false, message: 'Este código acaba de ser canjeado por otra persona.' });
+  if (isFreeFire) await RedeemCooldown.findOneAndUpdate({ uid }, { $set: { lastRedeemTime: new Date() } }, { upsert: true, new: true });
+  res.json({ success: true, message: '¡Canje procesado exitosamente!' });
+});
+app.post('/api/admin/redeem/generar', ...adminOnly, async (req, res) => {
+  const game = cleanText(req.body?.game, 100);
+  const packageType = cleanText(req.body?.packageType, 160);
+  if (!game || !packageType) return res.status(400).json({ success: false, error: 'Faltan datos.' });
+  const code = `STRIX-${crypto.randomBytes(5).toString('hex').toUpperCase()}`;
+  await RedeemCode.create({ code, game, packageType });
+  res.json({ success: true, message: 'Código generado correctamente.', code });
+});
+app.get('/api/admin/redeem/todos', ...adminOnly, async (req, res) => {
+  const codes = await RedeemCode.find().sort({ createdAt: -1 }).limit(1000).lean();
+  const formatted = codes.map(c => ({ id: c._id, code: c.code, game: c.game, packageType: c.packageType, estado: c.used ? 'Canjeado' : 'Disponible', canjeadoPor: { uid: c.game === 'Free Fire' ? (c.usedByUid || 'Pendiente') : 'No aplica', playerName: c.usedByName || 'Pendiente' }, fechaCreacion: c.createdAt }));
+  res.json({ success: true, codigos: formatted });
+});
+app.delete('/api/admin/redeem/:id', ...adminOnly, async (req, res) => {
+  const param = cleanText(req.params.id, 100);
+  let deleted = null;
+  if (validObjectId(param)) deleted = await RedeemCode.findByIdAndDelete(param);
+  if (!deleted) deleted = await RedeemCode.findOneAndDelete({ code: param.toUpperCase() });
+  if (!deleted) return res.status(404).json({ success: false, error: 'Código no encontrado.' });
+  res.json({ success: true, message: 'Código eliminado.' });
+});
+
+// -----------------------------------------------------------------------------
+// REGISTROS DE UID E IPs BLOQUEADAS
+// -----------------------------------------------------------------------------
+app.get('/api/admin/verificaciones', ...adminOnly, async (req, res) => {
+  const logs = await VerificationLog.find().sort({ createdAt: -1 }).limit(500).lean();
+  res.json({ success: true, logs });
+});
+app.delete('/api/admin/verificaciones', ...adminOnly, async (req, res) => {
+  const { ids, clearAll } = req.body || {};
+  if (clearAll === true) { await VerificationLog.deleteMany({}); return res.json({ success: true, message: 'Registros eliminados.' }); }
+  if (!Array.isArray(ids) || !ids.length || ids.length > 500 || ids.some(id => !validObjectId(id))) return res.status(400).json({ success: false, error: 'IDs no válidos.' });
+  await VerificationLog.deleteMany({ _id: { $in: ids } });
+  res.json({ success: true, message: 'Registros seleccionados eliminados.' });
+});
+app.post('/api/admin/bloquear-ip', ...adminOnly, async (req, res) => {
+  const ip = cleanText(req.body?.ip, 64);
+  if (!ip) return res.status(400).json({ success: false, error: 'Falta la IP.' });
+  await BlockedIp.findOneAndUpdate({ ip }, { $set: { reason: cleanText(req.body?.reason || 'Bloqueado por administrador', 300), createdAt: new Date() } }, { upsert: true, new: true });
+  res.json({ success: true, message: `IP ${ip} bloqueada.` });
+});
+app.get('/api/admin/ips-bloqueadas', ...adminOnly, async (req, res) => {
+  const ips = await BlockedIp.find().sort({ createdAt: -1 }).lean();
+  res.json({ success: true, ips });
+});
+app.delete('/api/admin/desbloquear-ip', ...adminOnly, async (req, res) => {
+  const ip = cleanText(req.body?.ip, 64);
+  if (!ip) return res.status(400).json({ success: false, error: 'Falta la IP.' });
+  const deleted = await BlockedIp.findOneAndDelete({ ip });
+  if (!deleted) return res.status(404).json({ success: false, error: 'La IP no está bloqueada.' });
+  res.json({ success: true, message: `IP ${ip} desbloqueada.` });
+});
+
+// -----------------------------------------------------------------------------
+// SOPORTE 24/7. Chats de invitado usan un token secreto devuelto al crearlos.
+// Admin puede consultar todos los chats mediante su JWT.
+// -----------------------------------------------------------------------------
+function canAccessChat(req, chat) {
+  if (req.user?.role === 'admin') return true;
+  if (req.user && chat.userId && String(req.user._id) === String(chat.userId)) return true;
+  const token = String(req.headers['x-chat-token'] || req.query.accessToken || req.body?.accessToken || '');
+  return !!(token && chat.accessTokenHash && crypto.createHash('sha256').update(token).digest('hex') === chat.accessTokenHash);
+}
+app.post('/api/support/chat/init', optionalAuth, async (req, res) => {
+  let chat = null;
+  if (req.body?.chatId && validObjectId(req.body.chatId)) chat = await SupportChat.findById(req.body.chatId);
+  if (chat && !canAccessChat(req, chat)) return res.status(403).json({ success: false, error: 'No tienes acceso a este chat.' });
+  if (!chat) {
+    const accessToken = crypto.randomBytes(32).toString('hex');
+    const totalChats = await SupportChat.countDocuments();
+    chat = await SupportChat.create({ chatNumber: totalChats + 1, userId: req.user?._id || null, userName: req.user?.nombre || cleanText(req.body?.userName || 'Cliente Anónimo', 100), userEmail: req.user?.email || cleanEmail(req.body?.userEmail), accessTokenHash: crypto.createHash('sha256').update(accessToken).digest('hex'), messages: [] });
+    return res.json({ success: true, chatId: chat._id, chatNumber: chat.chatNumber, accessToken });
+  }
+  res.json({ success: true, chatId: chat._id, chatNumber: chat.chatNumber });
+});
+app.get('/api/support/chat/:id', optionalAuth, async (req, res) => {
+  if (!validObjectId(req.params.id)) return res.status(400).json({ success: false, error: 'Chat no válido.' });
+  const chat = await SupportChat.findById(req.params.id);
+  if (!chat) return res.status(404).json({ success: false, error: 'Chat no encontrado.' });
+  if (!canAccessChat(req, chat)) return res.status(403).json({ success: false, error: 'No tienes acceso a este chat.' });
+  res.json({ success: true, messages: chat.messages, chatNumber: chat.chatNumber });
+});
+app.post('/api/support/chat/:id/send', optionalAuth, async (req, res) => {
+  if (!validObjectId(req.params.id)) return res.status(400).json({ success: false, error: 'Chat no válido.' });
+  const chat = await SupportChat.findById(req.params.id);
+  if (!chat) return res.status(404).json({ success: false, error: 'Chat no encontrado.' });
+  if (!canAccessChat(req, chat)) return res.status(403).json({ success: false, error: 'No tienes acceso a este chat.' });
+  const text = cleanText(req.body?.text, 4000);
+  const image = String(req.body?.image || '');
+  if (!text && !image) return res.status(400).json({ success: false, error: 'El mensaje está vacío.' });
+  if (image && image.length > 5 * 1024 * 1024) return res.status(400).json({ success: false, error: 'La imagen supera el tamaño permitido.' });
+  chat.messages.push({ sender: req.user?.role === 'admin' ? 'admin' : 'user', text, image, quotedSender: cleanText(req.body?.quotedSender, 100), quotedText: cleanText(req.body?.quotedText, 500), status: 'sent', timestamp: new Date() });
+  chat.lastActivity = new Date();
+  await chat.save();
+  res.json({ success: true, messageId: chat.messages[chat.messages.length - 1]._id });
+});
+app.post('/api/support/chat/:id/react', optionalAuth, async (req, res) => {
+  const chat = await SupportChat.findById(req.params.id);
+  if (!chat) return res.status(404).json({ success: false, error: 'Chat no encontrado.' });
+  if (!canAccessChat(req, chat)) return res.status(403).json({ success: false, error: 'No tienes acceso a este chat.' });
+  const message = chat.messages.id(req.body?.msgId);
+  if (!message) return res.status(404).json({ success: false, error: 'Mensaje no encontrado.' });
+  message.reaction = cleanText(req.body?.emoji, 12);
+  chat.lastActivity = new Date();
+  await chat.save();
+  res.json({ success: true });
+});
+app.get('/api/admin/support/chats', ...adminOnly, async (req, res) => {
+  const chats = await SupportChat.find().sort({ lastActivity: -1 }).limit(300).lean();
+  res.json({ success: true, chats });
+});
+app.post('/api/support/chat/:id/admin-action', ...adminOnly, async (req, res) => {
+  const chat = await SupportChat.findById(req.params.id);
+  if (!chat) return res.status(404).json({ success: false, error: 'Chat no encontrado.' });
+  const action = req.body?.action === 'join' ? 'join' : 'leave';
+  chat.messages.push({ sender: 'system', text: action === 'join' ? 'Un administrador se unió al chat' : 'Un administrador salió del chat', timestamp: new Date() });
+  chat.lastActivity = new Date();
+  await chat.save();
+  res.json({ success: true });
+});
+app.delete('/api/admin/support/chat/:id', ...adminOnly, async (req, res) => {
+  if (!validObjectId(req.params.id)) return res.status(400).json({ success: false, error: 'ID no válido.' });
+  await SupportChat.findByIdAndDelete(req.params.id);
+  res.json({ success: true });
+});
+
+
+// CORREOS MANUALES / ENTREGAS DIGITALES (compatibles con el panel administrativo).
+async function sendWithResend(type, data) {
+  const to = cleanEmail(data?.email || data?.to);
+  if (!validEmail(to)) throw new Error('Indica un correo de destino válido.');
+  if (!RESEND_API_KEY || !EMAIL_FROM) throw new Error('Resend no está configurado.');
+  const template = buildEmail(type, data);
+  const response = await fetch('https://api.resend.com/emails', {
+    method: 'POST', headers: { Authorization: `Bearer ${RESEND_API_KEY}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ from: EMAIL_FROM, to: [to], subject: template.subject, html: template.html }),
+    signal: AbortSignal.timeout(15000)
+  });
+  const result = await response.json().catch(() => ({}));
+  if (!response.ok) throw new Error(result.message || `Resend respondió ${response.status}`);
+  await EmailHistory.create({ to, type, subject: template.subject, status: 'sent' });
+  return { sent: true, id: result.id || null };
+}
+app.get('/api/admin/history', ...adminOnly, async (req, res) => {
+  const history = await EmailHistory.find().sort({ createdAt: -1 }).limit(300).lean();
+  res.json({ success: true, history });
+});
+app.post('/api/admin/send-manual', ...adminOnly, async (req, res) => {
+  try {
+    const type = cleanText(req.body?.type, 30);
+    if (!['freefire', 'giftcard', 'subscription', 'generic'].includes(type)) return res.status(400).json({ success: false, error: 'Tipo de correo no válido.' });
+    const result = await sendWithResend(type, req.body || {});
+    res.json({ success: true, message: 'Correo enviado.', result });
+  } catch (err) {
+    try { await EmailHistory.create({ to: cleanEmail(req.body?.email || req.body?.to) || 'unknown', type: cleanText(req.body?.type, 30) || 'unknown', status: 'error', error: cleanText(err.message, 400) }); } catch (_) {}
+    res.status(502).json({ success: false, error: err.message || 'No se pudo enviar el correo.' });
+  }
+});
+app.post('/api/admin/deliver', ...adminOnly, async (req, res) => {
+  try {
+    const type = cleanText(req.body?.type, 30);
+    if (!['freefire', 'giftcard', 'subscription', 'generic'].includes(type)) return res.status(400).json({ success: false, error: 'Tipo de entrega no válido.' });
+    const result = await sendWithResend(type, req.body || {});
+    res.json({ success: true, message: 'Entrega enviada al correo del cliente.', result });
+  } catch (err) { res.status(502).json({ success: false, error: err.message || 'No se pudo completar la entrega.' }); }
+});
+
+// -----------------------------------------------------------------------------
+// ADMIN: usuarios, estadísticas y pagos
+// -----------------------------------------------------------------------------
+app.get('/api/admin/usuarios', ...adminOnly, async (req, res) => {
+  const users = await UserAuth.find().select('nombre email telefono role active totalCompras points createdAt').sort({ createdAt: -1 }).limit(500).lean();
+  res.json({ success: true, users });
+});
+app.patch('/api/admin/usuarios/:id', ...adminOnly, async (req, res) => {
+  if (!validObjectId(req.params.id)) return res.status(400).json({ success: false, error: 'ID no válido.' });
+  const updates = {};
+  if (typeof req.body?.active === 'boolean') updates.active = req.body.active;
+  if (req.body?.role === 'user' || req.body?.role === 'admin') updates.role = req.body.role;
+  const user = await UserAuth.findByIdAndUpdate(req.params.id, { $set: updates }, { new: true }).select('nombre email role active points totalCompras');
+  if (!user) return res.status(404).json({ success: false, error: 'Usuario no encontrado.' });
+  res.json({ success: true, user });
+});
+app.get('/api/admin/pagos', ...adminOnly, async (req, res) => {
+  const payments = await PaymentReference.find().sort({ verifiedAt: -1 }).limit(500).lean();
+  res.json({ success: true, payments });
+});
+app.get('/api/admin/stats', ...adminOnly, async (req, res) => {
+  const [users, orders, completed, pending, revenue, chats, reviews] = await Promise.all([
+    UserAuth.countDocuments(), Order.countDocuments(), Order.countDocuments({ status: 'Completado' }), Order.countDocuments({ status: 'Pendiente' }),
+    Order.aggregate([{ $match: { status: 'Completado' } }, { $group: { _id: null, total: { $sum: '$amountBs' } } }]),
+    SupportChat.countDocuments(), Review.countDocuments()
+  ]);
+  res.json({ success: true, stats: { users, orders, completed, pending, revenueBs: revenue[0]?.total || 0, chats, reviews } });
+});
+
+// -----------------------------------------------------------------------------
+// SEMILLAS INICIALES + ADMIN BOOTSTRAP
+// -----------------------------------------------------------------------------
+const DEFAULT_GAMES = [
+  ['freefire', 'Free Fire'], ['roblox', 'Roblox'], ['bloodstrike', 'Blood Strike'], ['mobilelegends', 'Mobile Legends'],
+  ['leagueoflegends', 'League of Legends'], ['clashroyale', 'Clash Royale'], ['clashofclans', 'Clash of Clans'],
+  ['brawlstars', 'Brawl Stars'], ['minecraft', 'Minecraft (PC)'], ['valorant', 'Valorant Points'], ['genshinimpact', 'Genshin Impact'],
+  ['pubgmobile', 'PUBG Mobile'], ['arenabreakout', 'Arena Breakout'], ['marvelrivals', 'Marvel Rivals'], ['playstation', 'PlayStation'],
+  ['xbox', 'Xbox'], ['nintendo', 'Nintendo'], ['steam', 'Steam'], ['eneba', 'Eneba'], ['fortnite', 'Fortnite (PC)'],
+  ['discordnitro', 'Discord Nitro'], ['spotify', 'Spotify'], ['canva', 'Canva'], ['duolingo', 'Duolingo'], ['netflix', 'Netflix'],
+  ['hbomax', 'HBO Max'], ['disney', 'Disney+'], ['crunchyroll', 'Crunchyroll']
+];
+async function initializeDatabase() {
+  await GameStatus.bulkWrite(DEFAULT_GAMES.map(([gameId, name]) => ({ updateOne: { filter: { gameId }, update: { $setOnInsert: { gameId, name, maintenance: false } }, upsert: true } })));
+  if (ADMIN_EMAIL && ADMIN_PASSWORD) {
+    let admin = await UserAuth.findOne({ email: ADMIN_EMAIL }).select('+passwordHash +password');
+    if (!admin) {
+      admin = await UserAuth.create({ nombre: 'STRIX Admin', email: ADMIN_EMAIL, passwordHash: await bcrypt.hash(ADMIN_PASSWORD, 12), role: 'admin' });
+      console.log('[Admin] Usuario administrador inicial creado.');
+    } else if (admin.role !== 'admin') {
+      admin.role = 'admin';
+      await admin.save();
+      console.log('[Admin] Rol de administrador asignado a ADMIN_EMAIL.');
+    }
+  } else {
+    console.warn('[Admin] ADMIN_EMAIL / ADMIN_PASSWORD no configurados: crea/promueve el administrador antes de usar el panel.');
+  }
+  console.log('✅ STRIX Store: colecciones inicializadas.');
+}
+
+// -----------------------------------------------------------------------------
+// ERRORES
+// -----------------------------------------------------------------------------
+app.use((req, res) => res.status(404).json({ success: false, error: 'Ruta no encontrada.' }));
+app.use((err, req, res, next) => {
+  if (res.headersSent) return next(err);
+  if (err instanceof multer.MulterError) return res.status(400).json({ success: false, error: 'Archivo demasiado grande o inválido.' });
+  if (err.message?.includes('CORS')) return res.status(403).json({ success: false, error: 'Origen no autorizado.' });
+  console.error('[API Error]', err.stack || err.message);
+  res.status(500).json({ success: false, error: 'Error interno del servidor.' });
+});
+
+// Render: iniciar el servidor solo cuando MongoDB haya conectado correctamente.
+mongoose.connect(MONGODB_URI, { serverSelectionTimeoutMS: 15000 })
+  .then(async () => {
+    console.log('✅ Conectado a MongoDB Atlas.');
+    await initializeDatabase();
+    app.listen(PORT, () => console.log(`🚀 STRIX Store API activo en el puerto ${PORT}.`));
+  })
+  .catch(err => {
+    console.error('❌ No se pudo conectar a MongoDB:', err.message);
+    process.exit(1);
+  });
+
+// Limpieza diaria de chats de invitados inactivos por 90 días.
+setInterval(async () => {
+  try {
+    const expiration = new Date(Date.now() - 90 * 24 * 60 * 60 * 1000);
+    await SupportChat.deleteMany({ lastActivity: { $lt: expiration } });
+  } catch (err) { console.error('[Chat cleanup]', err.message); }
+}, 24 * 60 * 60 * 1000).unref();
+
+module.exports = app;
