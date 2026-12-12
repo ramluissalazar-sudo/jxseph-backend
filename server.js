@@ -65,6 +65,7 @@ const generalLimiter = rateLimit({ windowMs: 15 * 60 * 1000, limit: 400, standar
 const authLimiter = rateLimit({ windowMs: 15 * 60 * 1000, limit: 20, standardHeaders: 'draft-8', legacyHeaders: false, message: { success: false, message: 'Demasiados intentos. Prueba de nuevo más tarde.' } });
 const verifyLimiter = rateLimit({ windowMs: 60 * 1000, limit: 15, standardHeaders: 'draft-8', legacyHeaders: false });
 const paymentLimiter = rateLimit({ windowMs: 10 * 60 * 1000, limit: 10, standardHeaders: 'draft-8', legacyHeaders: false });
+const visitorPingLimiter = rateLimit({windowMs:60000,limit:30,standardHeaders:'draft-8',legacyHeaders:false,message:{success:false,error:'Demasiadas señales de actividad.'}});
 app.use('/api', generalLimiter);
 
 mongoose.set('strictQuery', true);
@@ -79,6 +80,18 @@ const blockedIpSchema = new mongoose.Schema({
   createdAt: { type: Date, default: Date.now }
 });
 const BlockedIp = mongoose.models.BlockedIp || mongoose.model('BlockedIp', blockedIpSchema);
+
+// Sesiones de presencia efímeras. MongoDB TTL las elimina tras 120 s sin heartbeat.
+const visitorSessionSchema = new mongoose.Schema({
+  sessionId:{type:String,unique:true,required:true,maxlength:80},
+  ip:{type:String,required:true,maxlength:64},
+  path:{type:String,default:'/',maxlength:180},
+  title:{type:String,default:'STRIX Store',maxlength:100},
+  device:{type:String,default:'PC',enum:['PC','Móvil','Tablet']},
+  startedAt:{type:Date,default:Date.now},
+  lastSeen:{type:Date,default:Date.now,expires:120}
+});
+const VisitorSession=mongoose.models.VisitorSession||mongoose.model('VisitorSession',visitorSessionSchema);
 
 const cacheSchema = new mongoose.Schema({
   uid: { type: String, unique: true, required: true, index: true },
@@ -1104,7 +1117,36 @@ app.get('/api/admin/comentarios', ...adminOnly, async (req, res) => {
 // -----------------------------------------------------------------------------
 app.get('/api/catalogo', async (req, res) => {
   const products = await Product.find({ active: true }).sort({ popular: -1, name: 1 }).lean();
+  res.set('Cache-Control','public, max-age=30, stale-while-revalidate=60');
   res.json({ success: true, products });
+});
+
+// El cliente envía heartbeat; la IP siempre procede de la conexión vista por el servidor.
+app.post('/api/visitors/ping',visitorPingLimiter,async(req,res)=>{
+  const sessionId=String(req.body?.sessionId||'').trim();
+  if(!/^[a-zA-Z0-9-]{20,80}$/.test(sessionId))return res.status(400).json({success:false,error:'Identificador de sesión no válido.'});
+  const rawPath=String(req.body?.path||'/').slice(0,300);
+  const path=(rawPath.startsWith('/')?rawPath:'/').split('?')[0].split('#')[0].slice(0,180)||'/';
+  const title=cleanText(req.body?.title||'STRIX Store',100)||'STRIX Store';
+  const ua=String(req.headers['user-agent']||'').toLowerCase();
+  const device=/ipad|tablet|kindle|silk/.test(ua)?'Tablet':/mobile|iphone|ipod|android/.test(ua)?'Móvil':'PC';
+  const now=new Date(),ip=String(req.clientIp||req.ip||'unknown').replace(/^::ffff:/,'').slice(0,64);
+  await VisitorSession.findOneAndUpdate({sessionId},{
+    $set:{ip,path,title,device,lastSeen:now},$setOnInsert:{sessionId,startedAt:now}
+  },{upsert:true,new:true,setDefaultsOnInsert:true});
+  res.set('Cache-Control','no-store');
+  res.json({success:true});
+});
+
+app.get('/api/admin/visitors',...adminOnly,async(req,res)=>{
+  const now=Date.now(),cutoff=new Date(now-90000);
+  const sessions=await VisitorSession.find({lastSeen:{$gte:cutoff}}).sort({lastSeen:-1}).limit(500).lean();
+  const visitors=sessions.map(v=>({
+    ip:v.ip,path:v.path,title:v.title,device:v.device,startedAt:v.startedAt,lastSeen:v.lastSeen,
+    durationSeconds:Math.max(0,Math.floor((now-new Date(v.startedAt||v.lastSeen).getTime())/1000))
+  }));
+  res.set('Cache-Control','no-store');
+  res.json({success:true,count:visitors.length,visitors});
 });
 app.get('/api/admin/catalogo', ...adminOnly, async (req, res) => {
   const products = await Product.find().sort({ name: 1 }).lean();
@@ -1434,8 +1476,38 @@ const DEFAULT_GAMES = [
   ['discordnitro', 'Discord Nitro'], ['spotify', 'Spotify'], ['canva', 'Canva'], ['duolingo', 'Duolingo'], ['netflix', 'Netflix'],
   ['hbomax', 'HBO Max'], ['disney', 'Disney+'], ['crunchyroll', 'Crunchyroll']
 ];
+const DEFAULT_CATALOG=[
+  ['free-fire','Free Fire','games','images/games/free-fire.webp','4.9','39K vendidos',true],
+  ['roblox','Roblox','games','images/games/roblox.png','4.8','7K vendidos',false],
+  ['bloodstrike','BloodStrike','games','images/games/bloodstrike.png','4.8','4K vendidos',false],
+  ['mobile-legends','Mobile Legends','games','images/games/mobile-legends.webp','','0 vendidos',false],
+  ['arena-breakout','Arena Breakout','games','images/games/arena-breakout.webp','','0 vendidos',false],
+  ['valorant-points','Valorant Points','games','images/games/valorant-points.webp','4.9','860 vendidos',false],
+  ['genshin-impact','Genshin Impact','games','images/games/genshin-impact.webp','','0 vendidos',false],
+  ['pubg-mobile','PUBG Mobile','games','images/games/pubg-mobile.webp','','0 vendidos',false],
+  ['clash-of-clans','Clash of Clans','games','images/games/clash-of-clans.png','4.9','1.8K vendidos',false],
+  ['clash-royale','Clash Royale','games','images/games/clash-royale.png','4.8','1.2K vendidos',false],
+  ['minecraft-pc','Minecraft (PC)','games','images/games/minecraft-pc.webp','4.8','2.6K vendidos',false],
+  ['brawl-stars','Brawl Stars','games','images/games/brawl-stars.webp','','0 vendidos',false],
+  ['playstation','PlayStation','giftcards','images/giftcards/playstation.png','','0 vendidos',false],
+  ['xbox','Xbox','giftcards','images/giftcards/xbox.png','','0 vendidos',false],
+  ['nintendo','Nintendo','giftcards','images/giftcards/nintendo.png','','0 vendidos',false],
+  ['steam','Steam','giftcards','images/giftcards/steam.png','','0 vendidos',false],
+  ['eneba','Eneba','giftcards','images/giftcards/eneba.png','','0 vendidos',false],
+  ['discord-nitro','Discord Nitro','giftcards','images/giftcards/discord-nitro.webp','','0 vendidos',false],
+  ['spotify','Spotify','subscriptions','images/subscriptions/spotify.png','','0 vendidos',false],
+  ['canva','Canva','subscriptions','images/subscriptions/canva.webp','','0 vendidos',false],
+  ['duolingo','Duolingo','subscriptions','images/subscriptions/duolingo.webp','','0 vendidos',false],
+  ['netflix','Netflix','subscriptions','images/subscriptions/netflix.png','','0 vendidos',false],
+  ['hbo-max','HBO Max','subscriptions','images/subscriptions/hbomax.png','','0 vendidos',false],
+  ['disney-plus','Disney+','subscriptions','images/subscriptions/disney+.png','','0 vendidos',false]
+].map(([productId,name,category,image,rating,sales,popular])=>({productId,name,category,image,rating,sales,popular,active:true,maintenance:false}));
+
 async function initializeDatabase() {
   await GameStatus.bulkWrite(DEFAULT_GAMES.map(([gameId, name]) => ({ updateOne: { filter: { gameId }, update: { $setOnInsert: { gameId, name, maintenance: false } }, upsert: true } })));
+  await Product.bulkWrite(DEFAULT_CATALOG.map(product=>({
+    updateOne:{filter:{productId:product.productId},update:{$setOnInsert:product},upsert:true}
+  })));
   if (ADMIN_EMAIL && ADMIN_PASSWORD) {
     let admin = await UserAuth.findOne({ email: ADMIN_EMAIL }).select('+passwordHash +password');
     if (!admin) {
