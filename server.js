@@ -655,6 +655,105 @@ app.post('/api/auth/google', authLimiter, async (req, res) => {
   }
 });
 
+
+app.post('/api/auth/google/access-token', authLimiter, async (req, res) => {
+  try {
+    const accessToken = String(req.body?.accessToken || '').trim();
+
+    if (!GOOGLE_CLIENT || !accessToken) {
+      return res.status(400).json({
+        success: false,
+        message: 'Falta el token de acceso de Google.'
+      });
+    }
+
+    // Google valida el Access Token y devuelve sus datos y permisos.
+    const tokenInfo = await GOOGLE_CLIENT.getTokenInfo(accessToken);
+
+    if (tokenInfo.aud && tokenInfo.aud !== GOOGLE_CLIENT_ID) {
+      return res.status(401).json({
+        success: false,
+        message: 'El token no pertenece a STRIX Store.'
+      });
+    }
+
+    const scopes = tokenInfo.scopes || [];
+    if (!scopes.includes('email')) {
+      return res.status(401).json({
+        success: false,
+        message: 'El token no tiene permiso para consultar el correo.'
+      });
+    }
+
+    // Obtener el perfil del usuario directamente desde Google.
+    const googleResponse = await fetch(
+      'https://www.googleapis.com/oauth2/v3/userinfo',
+      {
+        headers: { Authorization: `Bearer ${accessToken}` },
+        signal: AbortSignal.timeout(10000)
+      }
+    );
+
+    if (!googleResponse.ok) {
+      return res.status(401).json({
+        success: false,
+        message: 'Google rechazó el token de acceso.'
+      });
+    }
+
+    const profile = await googleResponse.json();
+
+    if (!profile.email || !profile.email_verified || !profile.sub) {
+      return res.status(401).json({
+        success: false,
+        message: 'La cuenta de Google no está verificada.'
+      });
+    }
+
+    const email = cleanEmail(profile.email);
+    let user = await UserAuth.findOne({ email });
+
+    if (!user) {
+      user = await UserAuth.create({
+        nombre: cleanText(profile.name || 'Usuario STRIX', 100),
+        email,
+        googleId: profile.sub,
+        foto: cleanText(profile.picture || '', 500)
+      });
+    } else {
+      if (user.googleId && user.googleId !== profile.sub) {
+        return res.status(409).json({
+          success: false,
+          message: 'Esta cuenta tiene un método de acceso distinto.'
+        });
+      }
+
+      user.googleId = profile.sub;
+      if (profile.picture) user.foto = cleanText(profile.picture, 500);
+      await user.save();
+    }
+
+    if (!user.active) {
+      return res.status(403).json({
+        success: false,
+        message: 'Esta cuenta está deshabilitada.'
+      });
+    }
+
+    return res.json({
+      success: true,
+      token: signToken(user),
+      user: publicUser(user)
+    });
+  } catch (err) {
+    console.error('[Google Access Token Auth]', err.message);
+    return res.status(401).json({
+      success: false,
+      message: 'No se pudo verificar la cuenta de Google.'
+    });
+  }
+});
+
 app.get('/api/auth/usuario', requireAuth, async (req, res) => res.json({ success: true, user: publicUser(req.user) }));
 app.get('/api/auth/me', requireAuth, async (req, res) => res.json({ success: true, user: publicUser(req.user) }));
 app.put('/api/auth/usuario', requireAuth, async (req, res) => {
