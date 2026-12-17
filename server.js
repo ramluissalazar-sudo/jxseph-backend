@@ -275,6 +275,7 @@ const productSchema = new mongoose.Schema({
     stock: { type: Number, default: -1, min: -1, validate: Number.isInteger },
     soldOut: { type: Boolean, default: false },
     packageId: String,
+    image: { type: String, default: '' },
     name: String,
     description: String,
     priceBs: { type: Number, min: 0 },
@@ -284,6 +285,16 @@ const productSchema = new mongoose.Schema({
   createdAt: { type: Date, default: Date.now }
 });
 const Product = mongoose.models.Product || mongoose.model('Product', productSchema);
+
+const DEFAULT_COC_PACKAGES = [
+  ['coc-1','80 gemas',1700,'gemas1.png'],
+  ['coc-2','500 gemas',3950,'gemas2.png'],
+  ['coc-3','1.200 gemas',6800,'gemas3.avif'],
+  ['coc-4','2.500 gemas',12990,'gemas4.avif'],
+  ['coc-5','6.500 gemas',30000,'gemas5.avif'],
+  ['coc-6','14.000 gemas',56500,'gemas6.avif'],
+  ['coc-7','Pase de Oro',6850,'pasedeoro.webp']
+].map(([packageId,name,priceBs,file])=>({packageId,name,description:name,priceBs,image:'images/packages/clash-of-clans/'+file,active:true,stock:-1}));
 
 const DEFAULT_ROBLOX_PACKAGES = [
   { packageId: 'rbx-50', name: '50 Robux', description: '50 Robux', priceBs: 770, active: true },
@@ -1856,6 +1867,11 @@ async function initializeDatabase() {
   await Product.bulkWrite(DEFAULT_CATALOG.map(product=>({
     updateOne:{filter:{productId:product.productId},update:{$setOnInsert:product},upsert:true}
   })));
+  // Inicializa Clash of Clans solo si no tiene paquetes: conserva los precios editados en el panel.
+  await Product.updateOne(
+    { productId: 'clash-of-clans', $or: [{ packages: { $exists: false } }, { packages: { $size: 0 } }] },
+    { $set: { packages: DEFAULT_COC_PACKAGES, updatedAt: new Date() } }
+  );
   // Migra los paquetes históricos de Roblox a MongoDB una sola vez si el producto aún no tiene paquetes.
   await Product.updateOne(
     { productId: 'roblox', $or: [{ packages: { $exists: false } }, { packages: { $size: 0 } }] },
