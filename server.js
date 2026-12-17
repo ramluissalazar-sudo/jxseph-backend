@@ -1061,7 +1061,7 @@ app.post('/api/verificar-pago', paymentVerifyLimiter, optionalAuth, upload.singl
 });
 
 
-/* Si la búsqueda automática agota sus dos minutos, guardar el pedido para revisión humana. */
+/* Si la búsqueda automática agota sus 50 segundos, guardar el pedido para revisión humana. */
 app.post('/api/pedidos/revision-manual', manualReviewLimiter, optionalAuth, upload.single('comprobante'), async (req, res) => {
   try {
     const body = req.body || {};
@@ -1080,7 +1080,7 @@ app.post('/api/pedidos/revision-manual', manualReviewLimiter, optionalAuth, uplo
     const existing = await Order.findOne({ reference: fields.reference, manualReview: true, email: fields.email }).sort({ createdAt: -1 });
     if (existing) return res.status(200).json({ success: true, manualReview: true, orderId: existing.orderId, order: existing, reused: true });
     fields.manualReview = true;
-    fields.manualReviewReason = 'No se encontró coincidencia durante los 2 minutos de verificación automática.';
+    fields.manualReviewReason = 'No se encontró coincidencia durante los 50 segundos de verificación automática.';
     fields.paymentVerificationStatus = 'manual_review';
     fields.paymentVerified = false;
     fields.status = 'Pendiente';
