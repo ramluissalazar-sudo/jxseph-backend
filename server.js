@@ -1069,7 +1069,7 @@ app.put('/api/admin/pedidos/:id', ...adminOnly, async (req, res) => {
     console.error('[Admin orders] Error:', err.message);
     return res.status(500).json({ success: false, error: 'No se pudo actualizar el pedido.' });
   } finally { await session.endSession(); }
-  if (newlyCompleted && updatedOrder) await sendOrderCompletedEmail(updatedOrder);
+  if (newlyCompleted && updatedOrder && !updatedOrder.isTest) await sendOrderCompletedEmail(updatedOrder);
   const fresh = await Order.findById(req.params.id).lean();
   res.json({ success: true, message: 'Pedido actualizado.', updatedOrder: fresh });
 });
