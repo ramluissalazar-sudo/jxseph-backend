@@ -156,6 +156,8 @@ const orderSchema = new mongoose.Schema({
   uidFreeFire: { type: String, default: '' },
   playerName: { type: String, default: '' },
   packageType: { type: String, default: '' },
+  packageId: { type: String, default: '' },
+  stockDeducted: { type: Boolean, default: false },
   quantity: { type: Number, default: 1, min: 1, max: 99 },
   amountBs: { type: Number, default: 0, min: 0 },
   discountBs: { type: Number, default: 0, min: 0 },
@@ -268,7 +270,10 @@ const productSchema = new mongoose.Schema({
   maintenance: { type: Boolean, default: false },
   maintenanceMessage: { type: String, default: 'Estamos realizando tareas de mantenimiento. Volveremos pronto.', maxlength: 500 },
   pointsPer100Bs: { type: Number, default: null, min: 0 },
+  soldOut: { type: Boolean, default: false },
   packages: [{
+    stock: { type: Number, default: -1, min: -1, validate: Number.isInteger },
+    soldOut: { type: Boolean, default: false },
     packageId: String,
     name: String,
     description: String,
@@ -875,6 +880,7 @@ async function resolveAuthoritativePaymentAmount(body) {
     (!packageId && packageType && item.name?.trim().toLowerCase() === packageType.toLowerCase())
   ));
 
+  if (product?.soldOut || selectedPackage?.soldOut || (selectedPackage?.stock >= 0 && selectedPackage.stock < quantity)) return { error: 'Producto o paquete agotado.' };
   if (!selectedPackage || !Number.isFinite(Number(selectedPackage.priceBs)) || Number(selectedPackage.priceBs) <= 0) {
     if (allowClientAmount) {
       const amount = Number(body.amountBs ?? body.montoEsperado ?? body.monto ?? 0);
@@ -913,6 +919,7 @@ function orderFieldsFromBody(body, user, ip, receiptImage = '') {
     category: cleanText(body.category || body.categoria, 80),
     uidFreeFire: cleanText(body.uidFreeFire || body.uid || body.idJugador, 30),
     playerName: cleanText(body.playerName || body.nombreJugador, 100),
+    packageId: cleanText(body.packageId || body.paqueteId, 100),
     packageType: cleanText(body.packageType || body.paquete || body.nombrePaquete, 160),
     quantity: Math.max(1, Math.min(99, Number(body.quantity || body.cantidad || 1))),
     amountBs: Math.max(0, Number(body.amountBs ?? body.montoEsperado ?? body.monto ?? 0)),
@@ -993,6 +1000,7 @@ app.post('/api/verificar-pago', paymentVerifyLimiter, optionalAuth, upload.singl
     }
     const pricing = await resolveAuthoritativePaymentAmount(body);
     if (pricing?.error) return res.status(400).json({ ok: false, success: false, mensaje: pricing.error });
+    if (pricing?.error) return res.status(409).json({ success: false, error: pricing.error, mensaje: pricing.error });
     if (!pricing) return res.status(409).json({ ok: false, success: false, mensaje: 'El precio de este paquete aún no está configurado en el catálogo seguro de STRIX. El administrador debe registrar su precio en Bs antes de aceptar verificaciones automáticas.' });
     const amountBs = Number(pricing.amountBs.toFixed(2));
     if (Math.abs(amountBsSent - amountBs) > 0.01) {
@@ -1014,7 +1022,7 @@ app.post('/api/verificar-pago', paymentVerifyLimiter, optionalAuth, upload.singl
     }
 
     const receipt = getReceipt(req);
-    const fields = orderFieldsFromBody({ ...body, reference, amountBs, quantity: pricing.quantity, discountBs: pricing.discountBs || 0 }, req.user, req.clientIp, receipt);
+    const fields = orderFieldsFromBody({ ...body, packageId: pricing.selectedPackage?.packageId || body.packageId, reference, amountBs, quantity: pricing.quantity, discountBs: pricing.discountBs || 0 }, req.user, req.clientIp, receipt);
     if (!fields.email || !validEmail(fields.email)) return res.status(400).json({ ok: false, success: false, mensaje: 'Debes indicar un correo válido.' });
     if (!fields.productId && !fields.productName) return res.status(400).json({ ok: false, success: false, mensaje: 'Falta identificar el producto.' });
     if (!fields.packageType) return res.status(400).json({ ok: false, success: false, mensaje: 'Falta seleccionar el paquete.' });
@@ -1157,6 +1165,18 @@ app.put('/api/admin/pedidos/:id', ...adminOnly, async (req, res) => {
         order.paymentVerificationStatus = 'manual_verified';
         order.paymentVerification = { provider: 'Admin STRIX — revisión manual', verifiedAt: new Date() };
         order.manualReviewReason = 'Pago comprobado manualmente por un administrador.';
+      }
+      if (status === 'Completado' && !order.isTest && !order.stockDeducted && order.productId === 'roblox') {
+        const product = await Product.findOne({ productId: 'roblox' }).session(session);
+        const pkg = product?.packages?.find(p => (order.packageId && p.packageId === order.packageId) || (!order.packageId && p.name === order.packageType));
+        if (!product || !pkg) throw Object.assign(new Error('Paquete de Roblox no encontrado.'), { statusCode: 409 });
+        const qty = Math.max(1, Number(order.quantity || 1));
+        if (pkg.stock >= 0) {
+          if (pkg.stock < qty) throw Object.assign(new Error('Stock insuficiente para entregar este pedido.'), { statusCode: 409 });
+          pkg.stock -= qty;
+          await product.save({ session });
+        }
+        order.stockDeducted = true;
       }
       order.status = status;
       order.updatedAt = new Date();
@@ -1445,7 +1465,7 @@ app.post('/api/admin/catalogo', ...adminOnly, async (req, res) => {
   res.status(201).json({ success: true, product });
 });
 app.put('/api/admin/catalogo/:productId', ...adminOnly, async (req, res) => {
-  const allowed = ['name', 'description', 'category', 'image', 'coverImage', 'rating', 'sales', 'popular', 'active', 'maintenance', 'maintenanceMessage', 'pointsPer100Bs', 'packages'];
+  const allowed = ['name', 'description', 'category', 'image', 'coverImage', 'rating', 'sales', 'popular', 'active', 'maintenance', 'maintenanceMessage', 'pointsPer100Bs', 'packages', 'soldOut'];
   const updates = {};
   for (const key of allowed) if (req.body?.[key] !== undefined) updates[key] = req.body[key];
   updates.updatedAt = new Date();
