@@ -157,7 +157,7 @@ const orderSchema = new mongoose.Schema({
   paymentVerified: { type: Boolean, default: false },
   manualReview: { type: Boolean, default: false, index: true },
   manualReviewReason: { type: String, default: '' },
-  paymentVerificationStatus: { type: String, enum: ['not_checked', 'verified', 'manual_review'], default: 'not_checked' },
+  paymentVerificationStatus: { type: String, enum: ['not_checked', 'verified', 'manual_review', 'manual_verified'], default: 'not_checked' },
   isTest: { type: Boolean, default: false, index: true },
   paymentVerification: { type: mongoose.Schema.Types.Mixed, default: null },
   paymentMethod: { type: String, default: 'Pago Móvil' },
@@ -1092,6 +1092,15 @@ app.put('/api/admin/pedidos/:id', ...adminOnly, async (req, res) => {
       const order = await Order.findById(req.params.id).session(session);
       if (!order) throw Object.assign(new Error('Pedido no encontrado.'), { statusCode: 404 });
       const previousStatus = order.status;
+      if (status === 'Completado' && order.manualReview && order.reference && !order.paymentVerified) {
+        const usedReference = await PaymentReference.findOne({ reference: order.reference }).session(session).lean();
+        if (usedReference && usedReference.orderId !== order.orderId) throw Object.assign(new Error('Esta referencia ya fue registrada en otro pedido.'), { statusCode: 409 });
+        if (!usedReference) await PaymentReference.create([{ reference: order.reference, amountBs: order.amountBs, orderId: order.orderId, phone: order.phone, providerResponse: { source: 'admin_manual_review' } }], { session });
+        order.paymentVerified = true;
+        order.paymentVerificationStatus = 'manual_verified';
+        order.paymentVerification = { provider: 'Admin STRIX — revisión manual', verifiedAt: new Date() };
+        order.manualReviewReason = 'Pago comprobado manualmente por un administrador.';
+      }
       order.status = status;
       order.updatedAt = new Date();
       if (status === 'Completado' && previousStatus !== 'Completado') {
@@ -1116,6 +1125,7 @@ app.put('/api/admin/pedidos/:id', ...adminOnly, async (req, res) => {
     });
   } catch (err) {
     if (err.statusCode === 404) return res.status(404).json({ success: false, error: err.message });
+    if (err.statusCode === 409) return res.status(409).json({ success: false, error: err.message });
     console.error('[Admin orders] Error:', err.message);
     return res.status(500).json({ success: false, error: 'No se pudo actualizar el pedido.' });
   } finally { await session.endSession(); }
