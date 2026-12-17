@@ -270,6 +270,7 @@ const productSchema = new mongoose.Schema({
   maintenance: { type: Boolean, default: false },
   maintenanceMessage: { type: String, default: 'Estamos realizando tareas de mantenimiento. Volveremos pronto.', maxlength: 500 },
   pointsPer100Bs: { type: Number, default: null, min: 0 },
+  showStock: { type: Boolean, default: true },
   soldOut: { type: Boolean, default: false },
   packages: [{
     stock: { type: Number, default: -1, min: -1, validate: Number.isInteger },
@@ -1504,7 +1505,7 @@ app.post('/api/admin/catalogo', ...adminOnly, async (req, res) => {
   res.status(201).json({ success: true, product });
 });
 app.put('/api/admin/catalogo/:productId', ...adminOnly, async (req, res) => {
-  const allowed = ['name', 'description', 'category', 'image', 'coverImage', 'rating', 'sales', 'popular', 'active', 'maintenance', 'maintenanceMessage', 'pointsPer100Bs', 'packages', 'soldOut'];
+  const allowed = ['name', 'description', 'category', 'image', 'coverImage', 'rating', 'sales', 'popular', 'active', 'maintenance', 'maintenanceMessage', 'pointsPer100Bs', 'packages', 'soldOut', 'showStock'];
   const updates = {};
   for (const key of allowed) if (req.body?.[key] !== undefined) updates[key] = req.body[key];
   updates.updatedAt = new Date();
