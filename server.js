@@ -940,6 +940,11 @@ app.post('/api/pedidos', paymentLimiter, optionalAuth, async (req, res) => {
     const receipt = getReceipt(req);
     const fields = orderFieldsFromBody(req.body || {}, req.user, req.clientIp, receipt);
     const productStatus = fields.productId ? await Product.findOne({ productId: fields.productId }).select('maintenance maintenanceMessage').lean() : null;
+    if (fields.productId === 'roblox') {
+      const product = await Product.findOne({ productId: 'roblox' }).lean();
+      const pkg = product?.packages?.find(p => (fields.packageId && p.packageId === fields.packageId) || (!fields.packageId && p.name === fields.packageType));
+      if (!product || !pkg || product.soldOut || pkg.soldOut || pkg.active === false || (pkg.stock >= 0 && pkg.stock < fields.quantity)) return res.status(409).json({ success: false, error: 'Paquete agotado.' });
+    }
     if (productStatus?.maintenance) return res.status(423).json({ success: false, maintenance: true, error: productStatus.maintenanceMessage || 'Este juego está temporalmente en mantenimiento.' });
     if (!fields.email || !validEmail(fields.email)) return res.status(400).json({ success: false, error: 'Debes indicar un correo válido.' });
     if (!fields.productId && !fields.productName) return res.status(400).json({ success: false, error: 'Falta identificar el producto.' });
