@@ -1313,16 +1313,17 @@ app.put('/api/admin/games-status/:gameId', ...adminOnly, async (req, res) => {
 // -----------------------------------------------------------------------------
 app.post('/api/cupones/validar', async (req, res) => {
   const code = cleanText(req.body?.code, 40).toUpperCase();
-  const amountBs = Number(req.body?.amountBs || 0);
+  const hasAmount = req.body?.amountBs !== undefined && req.body?.amountBs !== null && req.body?.amountBs !== '';
+  const amountBs = hasAmount ? Number(req.body.amountBs) : null;
   const productId = cleanText(req.body?.productId, 100);
-  if (!code || !Number.isFinite(amountBs) || amountBs <= 0) return res.status(400).json({ success: false, error: 'Código o monto no válido.' });
+  if (!code || !productId || (hasAmount && (!Number.isFinite(amountBs) || amountBs <= 0))) return res.status(400).json({ success: false, error: 'Código, producto o monto no válido.' });
   const coupon = await Coupon.findOne({ code, active: true }).lean();
   const now = new Date();
   if (!coupon || (coupon.startsAt && coupon.startsAt > now) || (coupon.expiresAt && coupon.expiresAt < now) || (coupon.usageLimit > 0 && coupon.usedCount >= coupon.usageLimit) || (coupon.productIds.length && !coupon.productIds.includes(productId))) {
     return res.status(404).json({ success: false, valid: false, error: 'Cupón no válido o vencido.' });
   }
-  const discountBs = Math.round(amountBs * coupon.discountPercent) / 100;
-  res.json({ success: true, valid: true, code, discountPercent: coupon.discountPercent, discountBs, totalBs: Math.max(0, amountBs - discountBs) });
+  const discountBs = hasAmount ? Math.round(amountBs * coupon.discountPercent) / 100 : null;
+  res.json({ success: true, valid: true, code, discountPercent: coupon.discountPercent, discountBs, totalBs: hasAmount ? Math.max(0, amountBs - discountBs) : null });
 });
 app.get('/api/admin/cupones', ...adminOnly, async (req, res) => {
   const coupons = await Coupon.find().sort({ createdAt: -1 }).lean();
