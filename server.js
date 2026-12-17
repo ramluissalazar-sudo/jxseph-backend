@@ -245,6 +245,7 @@ const productSchema = new mongoose.Schema({
   popular: { type: Boolean, default: false },
   active: { type: Boolean, default: true },
   maintenance: { type: Boolean, default: false },
+  maintenanceMessage: { type: String, default: 'Estamos realizando tareas de mantenimiento. Volveremos pronto.', maxlength: 500 },
   pointsPer100Bs: { type: Number, default: null, min: 0 },
   packages: [{
     packageId: String,
@@ -505,10 +506,15 @@ async function processUidVerification(rawUid, ip) {
   }
 }
 app.get('/verificar', verifyLimiter, async (req, res) => {
+  const product = await Product.findOne({ productId: 'free-fire' }).select('maintenance maintenanceMessage').lean();
+  if (product?.maintenance) return res.status(423).json({ valid: false, maintenance: true, error: product.maintenanceMessage || 'Free Fire está en mantenimiento.' });
   const result = await processUidVerification(req.query.uid, req.clientIp);
   res.json(result);
 });
 app.post('/api/verificar-id', verifyLimiter, async (req, res) => {
+  const productId = cleanText(req.body?.productId || 'free-fire', 100);
+  const product = await Product.findOne({ productId }).select('maintenance maintenanceMessage').lean();
+  if (product?.maintenance) return res.status(423).json({ success: false, valid: false, maintenance: true, error: product.maintenanceMessage || 'Este juego está en mantenimiento.' });
   const result = await processUidVerification(req.body?.uid, req.clientIp);
   res.json({ success: result.valid, valid: result.valid, playerName: result.playerName || result.AccountName || null, AccountName: result.AccountName || null, cached: !!result.cached, error: result.error || null });
 });
@@ -869,6 +875,8 @@ app.post('/api/pedidos', paymentLimiter, optionalAuth, async (req, res) => {
   try {
     const receipt = getReceipt(req);
     const fields = orderFieldsFromBody(req.body || {}, req.user, req.clientIp, receipt);
+    const productStatus = fields.productId ? await Product.findOne({ productId: fields.productId }).select('maintenance maintenanceMessage').lean() : null;
+    if (productStatus?.maintenance) return res.status(423).json({ success: false, maintenance: true, error: productStatus.maintenanceMessage || 'Este juego está temporalmente en mantenimiento.' });
     if (!fields.email || !validEmail(fields.email)) return res.status(400).json({ success: false, error: 'Debes indicar un correo válido.' });
     if (!fields.productId && !fields.productName) return res.status(400).json({ success: false, error: 'Falta identificar el producto.' });
     if (!fields.packageType) return res.status(400).json({ success: false, error: 'Falta seleccionar el paquete.' });
@@ -915,6 +923,9 @@ app.post('/api/verificar-pago', paymentLimiter, optionalAuth, upload.single('com
   try {
     if (!PAGO_MOVIL_SCRIPT_URL) return res.status(503).json({ ok: false, success: false, mensaje: 'La verificación de Pago Móvil no está configurada en el servidor.' });
     const body = req.body || {};
+    const requestedProductId = cleanText(body.productId || body.productoId, 100);
+    const productStatus = requestedProductId ? await Product.findOne({ productId: requestedProductId }).select('maintenance maintenanceMessage').lean() : null;
+    if (productStatus?.maintenance) return res.status(423).json({ ok: false, success: false, maintenance: true, mensaje: productStatus.maintenanceMessage || 'Este juego está temporalmente en mantenimiento.' });
     const referenceRaw = String(body.referencia || body.reference || '').replace(/\D/g, '');
     const reference = referenceRaw.slice(-6);
     const amountString = String(body.montoEsperado || body.amountBs || body.monto || '').trim();
@@ -1284,7 +1295,7 @@ app.get('/api/catalogo', async (req, res) => {
   const normalizedProducts = products.map(product => product.productId === 'roblox'
     ? { ...product, packages: ROBLOX_PACKAGE_CATALOG }
     : product);
-  res.set('Cache-Control','public, max-age=30, stale-while-revalidate=60');
+  res.set('Cache-Control', 'no-store, max-age=0');
   res.json({ success: true, products: normalizedProducts });
 });
 
@@ -1327,7 +1338,7 @@ app.post('/api/admin/catalogo', ...adminOnly, async (req, res) => {
   res.status(201).json({ success: true, product });
 });
 app.put('/api/admin/catalogo/:productId', ...adminOnly, async (req, res) => {
-  const allowed = ['name', 'description', 'category', 'image', 'coverImage', 'rating', 'sales', 'popular', 'active', 'maintenance', 'pointsPer100Bs', 'packages'];
+  const allowed = ['name', 'description', 'category', 'image', 'coverImage', 'rating', 'sales', 'popular', 'active', 'maintenance', 'maintenanceMessage', 'pointsPer100Bs', 'packages'];
   const updates = {};
   for (const key of allowed) if (req.body?.[key] !== undefined) updates[key] = req.body[key];
   updates.updatedAt = new Date();
@@ -1343,20 +1354,34 @@ app.delete('/api/admin/catalogo/:productId', ...adminOnly, async (req, res) => {
 
 // Mantiene compatibilidad con las rutas de estado de juegos del backend anterior.
 app.get('/api/games-status', async (req, res) => {
-  const games = await GameStatus.find().lean();
+  const products = await Product.find({ category: 'games', active: true }).select('productId maintenance').lean();
   const status = {};
-  games.forEach(game => { status[game.gameId] = game.maintenance; });
+  products.forEach(product => { status[product.productId] = !!product.maintenance; });
+  res.set('Cache-Control', 'no-store');
   res.json({ success: true, status });
 });
 app.get('/api/admin/games-status', ...adminOnly, async (req, res) => {
-  const games = await GameStatus.find().sort({ name: 1 }).lean();
+  const products = await Product.find({ category: 'games' }).sort({ name: 1 }).lean();
+  const games = products.map(product => ({
+    gameId: product.productId, name: product.name, maintenance: !!product.maintenance,
+    maintenanceMessage: product.maintenanceMessage || 'Estamos realizando tareas de mantenimiento. Volveremos pronto.'
+  }));
+  res.set('Cache-Control', 'no-store');
   res.json({ success: true, games });
 });
 app.put('/api/admin/games-status/:gameId', ...adminOnly, async (req, res) => {
-  const updated = await GameStatus.findOneAndUpdate({ gameId: cleanText(req.params.gameId, 100) }, { $set: { maintenance: !!req.body?.maintenance, updatedAt: new Date() } }, { new: true });
-  if (!updated) return res.status(404).json({ success: false, error: 'Juego no encontrado.' });
-  await Product.updateOne({ productId: updated.gameId }, { $set: { maintenance: updated.maintenance } });
-  res.json({ success: true, game: updated });
+  const gameId = cleanText(req.params.gameId, 100);
+  const maintenance = req.body?.maintenance === true;
+  const maintenanceMessage = cleanText(req.body?.maintenanceMessage || 'Estamos realizando tareas de mantenimiento. Volveremos pronto.', 500);
+  const product = await Product.findOneAndUpdate({ productId: gameId, category: 'games' }, {
+    $set: { maintenance, maintenanceMessage, updatedAt: new Date() }
+  }, { new: true, runValidators: true });
+  if (!product) return res.status(404).json({ success: false, error: 'Juego no encontrado en el catálogo.' });
+  await GameStatus.findOneAndUpdate({ gameId }, {
+    $set: { name: product.name, maintenance, updatedAt: new Date() }, $setOnInsert: { gameId }
+  }, { upsert: true, new: true, setDefaultsOnInsert: true });
+  res.set('Cache-Control', 'no-store');
+  res.json({ success: true, game: { gameId, name: product.name, maintenance, maintenanceMessage } });
 });
 
 // -----------------------------------------------------------------------------
