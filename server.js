@@ -257,6 +257,15 @@ const productSchema = new mongoose.Schema({
 });
 const Product = mongoose.models.Product || mongoose.model('Product', productSchema);
 
+const ROBLOX_PACKAGE_CATALOG = [
+  { packageId: 'rbx-50', name: '50 Robux', description: '50 Robux', priceBs: 770, active: true },
+  { packageId: 'rbx-100', name: '100 Robux', description: '100 Robux', priceBs: 1390, active: true },
+  { packageId: 'rbx-275', name: '275 Robux', description: '275 Robux', priceBs: 3250, active: true },
+  { packageId: 'rbx-300', name: '300 Robux', description: '300 Robux', priceBs: 4200, active: true },
+  { packageId: 'rbx-500', name: '500 Robux', description: '500 Robux', priceBs: 6300, active: true },
+  { packageId: 'rbx-1000', name: '1.000 Robux', description: '1.000 Robux', priceBs: 12000, active: true }
+];
+
 const pointsLedgerSchema = new mongoose.Schema({
   userId: { type: mongoose.Schema.Types.ObjectId, ref: 'UserAuth', required: true, index: true },
   email: { type: String, lowercase: true, trim: true },
@@ -791,10 +800,15 @@ async function resolveAuthoritativePaymentAmount(body) {
   const packageId = cleanText(body.packageId || body.paqueteId, 100);
   const quantity = Math.max(1, Math.min(99, Number(body.quantity || body.cantidad || 1)));
   const product = productId ? await Product.findOne({ productId }).lean() : null;
-  const selectedPackage = product?.packages?.find(item => item.active !== false && (
-    (packageId && item.packageId === packageId) ||
-    (!packageId && packageType && item.name?.trim().toLowerCase() === packageType.toLowerCase())
-  ));
+  const selectedPackage = productId === 'roblox'
+    ? ROBLOX_PACKAGE_CATALOG.find(item => item.active !== false && (
+        (packageId && item.packageId === packageId) ||
+        (!packageId && packageType && item.name.toLowerCase() === packageType.toLowerCase())
+      ))
+    : product?.packages?.find(item => item.active !== false && (
+        (packageId && item.packageId === packageId) ||
+        (!packageId && packageType && item.name?.trim().toLowerCase() === packageType.toLowerCase())
+      ));
 
   if (!selectedPackage || !Number.isFinite(Number(selectedPackage.priceBs)) || Number(selectedPackage.priceBs) <= 0) {
     if (allowClientAmount) {
@@ -1216,8 +1230,11 @@ app.get('/api/admin/comentarios', ...adminOnly, async (req, res) => {
 // -----------------------------------------------------------------------------
 app.get('/api/catalogo', async (req, res) => {
   const products = await Product.find({ active: true }).sort({ popular: -1, name: 1 }).lean();
+  const normalizedProducts = products.map(product => product.productId === 'roblox'
+    ? { ...product, packages: ROBLOX_PACKAGE_CATALOG }
+    : product);
   res.set('Cache-Control','public, max-age=30, stale-while-revalidate=60');
-  res.json({ success: true, products });
+  res.json({ success: true, products: normalizedProducts });
 });
 
 // El cliente envía heartbeat; la IP siempre procede de la conexión vista por el servidor.
