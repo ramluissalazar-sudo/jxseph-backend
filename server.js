@@ -280,7 +280,7 @@ const productSchema = new mongoose.Schema({
 });
 const Product = mongoose.models.Product || mongoose.model('Product', productSchema);
 
-const ROBLOX_PACKAGE_CATALOG = [
+const DEFAULT_ROBLOX_PACKAGES = [
   { packageId: 'rbx-50', name: '50 Robux', description: '50 Robux', priceBs: 770, active: true },
   { packageId: 'rbx-100', name: '100 Robux', description: '100 Robux', priceBs: 1390, active: true },
   { packageId: 'rbx-275', name: '275 Robux', description: '275 Robux', priceBs: 3250, active: true },
@@ -870,15 +870,10 @@ async function resolveAuthoritativePaymentAmount(body) {
   const packageId = cleanText(body.packageId || body.paqueteId, 100);
   const quantity = Math.max(1, Math.min(99, Number(body.quantity || body.cantidad || 1)));
   const product = productId ? await Product.findOne({ productId }).lean() : null;
-  const selectedPackage = productId === 'roblox'
-    ? ROBLOX_PACKAGE_CATALOG.find(item => item.active !== false && (
-        (packageId && item.packageId === packageId) ||
-        (!packageId && packageType && item.name.toLowerCase() === packageType.toLowerCase())
-      ))
-    : product?.packages?.find(item => item.active !== false && (
-        (packageId && item.packageId === packageId) ||
-        (!packageId && packageType && item.name?.trim().toLowerCase() === packageType.toLowerCase())
-      ));
+  const selectedPackage = product?.packages?.find(item => item.active !== false && (
+    (packageId && item.packageId === packageId) ||
+    (!packageId && packageType && item.name?.trim().toLowerCase() === packageType.toLowerCase())
+  ));
 
   if (!selectedPackage || !Number.isFinite(Number(selectedPackage.priceBs)) || Number(selectedPackage.priceBs) <= 0) {
     if (allowClientAmount) {
@@ -1406,9 +1401,7 @@ app.get('/api/admin/comentarios', ...adminOnly, async (req, res) => {
 // -----------------------------------------------------------------------------
 app.get('/api/catalogo', async (req, res) => {
   const products = await Product.find({ active: true }).sort({ popular: -1, name: 1 }).lean();
-  const normalizedProducts = products.map(product => product.productId === 'roblox'
-    ? { ...product, packages: ROBLOX_PACKAGE_CATALOG }
-    : product);
+  const normalizedProducts = products;
   res.set('Cache-Control', 'no-store, max-age=0');
   res.json({ success: true, products: normalizedProducts });
 });
@@ -1815,6 +1808,11 @@ async function initializeDatabase() {
   await Product.bulkWrite(DEFAULT_CATALOG.map(product=>({
     updateOne:{filter:{productId:product.productId},update:{$setOnInsert:product},upsert:true}
   })));
+  // Migra los paquetes históricos de Roblox a MongoDB una sola vez si el producto aún no tiene paquetes.
+  await Product.updateOne(
+    { productId: 'roblox', $or: [{ packages: { $exists: false } }, { packages: { $size: 0 } }] },
+    { $set: { packages: DEFAULT_ROBLOX_PACKAGES, updatedAt: new Date() } }
+  );
   if (ADMIN_EMAIL && ADMIN_PASSWORD) {
     let admin = await UserAuth.findOne({ email: ADMIN_EMAIL }).select('+passwordHash +password');
     if (!admin) {
