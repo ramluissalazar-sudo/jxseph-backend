@@ -155,6 +155,9 @@ const orderSchema = new mongoose.Schema({
   reference: { type: String, default: '', index: true },
   receiptImage: { type: String, default: '' },
   paymentVerified: { type: Boolean, default: false },
+  manualReview: { type: Boolean, default: false, index: true },
+  manualReviewReason: { type: String, default: '' },
+  paymentVerificationStatus: { type: String, enum: ['not_checked', 'verified', 'manual_review'], default: 'not_checked' },
   isTest: { type: Boolean, default: false, index: true },
   paymentVerification: { type: mongoose.Schema.Types.Mixed, default: null },
   paymentMethod: { type: String, default: 'Pago Móvil' },
@@ -422,7 +425,7 @@ function getReceipt(req) {
   return raw;
 }
 function makeOrderId() {
-  return `SX-${Date.now().toString(36).toUpperCase()}-${crypto.randomBytes(3).toString('hex').toUpperCase()}`;
+  return `SX-${crypto.randomBytes(4).readUInt32BE(0).toString(36).toUpperCase().padStart(5, '0').slice(-5)}`;
 }
 function publicUser(user) {
   return { id: String(user._id), nombre: user.nombre, email: user.email, telefono: user.telefono || '', foto: user.foto || '', role: user.role, totalCompras: user.totalCompras || 0, points: user.points || 0, createdAt: user.createdAt };
@@ -921,7 +924,7 @@ app.post('/api/admin/test/pedidos', ...adminOnly, async (req, res) => {
 
 app.post('/api/verificar-pago', paymentLimiter, optionalAuth, upload.single('comprobante'), async (req, res) => {
   try {
-    if (!PAGO_MOVIL_SCRIPT_URL) return res.status(503).json({ ok: false, success: false, mensaje: 'La verificación de Pago Móvil no está configurada en el servidor.' });
+    if (!PAGO_MOVIL_SCRIPT_URL) return res.status(503).json({ ok: false, success: false, retryable: true, mensaje: 'La verificación automática no está disponible en este momento.' });
     const body = req.body || {};
     const requestedProductId = cleanText(body.productId || body.productoId, 100);
     const productStatus = requestedProductId ? await Product.findOne({ productId: requestedProductId }).select('maintenance maintenanceMessage').lean() : null;
@@ -947,12 +950,12 @@ app.post('/api/verificar-pago', paymentLimiter, optionalAuth, upload.single('com
     verifyUrl.searchParams.set('ref', reference);
     verifyUrl.searchParams.set('monto', amountString);
     const response = await fetch(verifyUrl, { signal: AbortSignal.timeout(15000), redirect: 'follow' });
-    if (!response.ok) return res.status(502).json({ ok: false, success: false, mensaje: 'El verificador de Pago Móvil no respondió correctamente.' });
+    if (!response.ok) return res.status(502).json({ ok: false, success: false, retryable: true, mensaje: 'El verificador de Pago Móvil no respondió correctamente.' });
     let providerData;
     try { providerData = await response.json(); }
     catch (_) { return res.status(502).json({ ok: false, success: false, mensaje: 'El verificador devolvió una respuesta no válida.' }); }
     if (providerData?.ok !== true) {
-      return res.status(400).json({ ok: false, success: false, mensaje: cleanText(providerData?.mensaje || providerData?.message || 'No se encontró un pago válido con esos datos.', 250), provider: providerData });
+      return res.status(200).json({ ok: false, success: false, retryable: true, mensaje: cleanText(providerData?.mensaje || providerData?.message || 'Todavía no se encontró el pago. Seguimos buscando.', 250), provider: providerData });
     }
 
     const receipt = getReceipt(req);
@@ -963,6 +966,7 @@ app.post('/api/verificar-pago', paymentLimiter, optionalAuth, upload.single('com
     if (req.user && fields.email !== req.user.email) return res.status(403).json({ ok: false, success: false, mensaje: 'El correo debe coincidir con tu sesión.' });
 
     fields.paymentVerified = true;
+    fields.paymentVerificationStatus = 'verified';
     if (pricing.source === 'catalog') fields.couponCode = pricing.couponCode || '';
     fields.paymentVerification = { provider: 'Google Apps Script', verifiedAt: new Date(), response: providerData };
     const order = await Order.create(fields);
@@ -992,6 +996,41 @@ app.post('/api/verificar-pago', paymentLimiter, optionalAuth, upload.single('com
     if (err instanceof multer.MulterError) return res.status(400).json({ ok: false, success: false, mensaje: 'El comprobante supera el tamaño permitido de 5 MB.' });
     console.error('[Pago Móvil] Error:', err.message);
     res.status(500).json({ ok: false, success: false, mensaje: 'No se pudo completar la verificación del pago.' });
+  }
+});
+
+
+/* Si la búsqueda automática agota sus dos minutos, guardar el pedido para revisión humana. */
+app.post('/api/pedidos/revision-manual', paymentLimiter, optionalAuth, upload.single('comprobante'), async (req, res) => {
+  try {
+    const body = req.body || {};
+    const fields = orderFieldsFromBody(body, req.user, req.clientIp, getReceipt(req));
+    if (!fields.email || !validEmail(fields.email)) return res.status(400).json({ success: false, error: 'Debes indicar un correo válido.' });
+    if (!fields.productId && !fields.productName) return res.status(400).json({ success: false, error: 'Falta identificar el producto.' });
+    if (!fields.packageType) return res.status(400).json({ success: false, error: 'Falta seleccionar el paquete.' });
+    if (!(fields.amountBs > 0)) return res.status(400).json({ success: false, error: 'El monto del pedido no es válido.' });
+    if (!fields.receiptImage) return res.status(400).json({ success: false, error: 'Adjunta el comprobante para que el equipo pueda revisar el pago.' });
+    if (!/^\d{6}$/.test(fields.reference)) return res.status(400).json({ success: false, error: 'La referencia debe contener seis dígitos.' });
+    if (req.user && fields.email !== req.user.email) return res.status(403).json({ success: false, error: 'El correo debe coincidir con tu sesión.' });
+    const productStatus = fields.productId ? await Product.findOne({ productId: fields.productId }).select('maintenance maintenanceMessage').lean() : null;
+    if (productStatus?.maintenance) return res.status(423).json({ success: false, maintenance: true, error: productStatus.maintenanceMessage || 'Este juego está temporalmente en mantenimiento.' });
+    const verifiedReference = await PaymentReference.findOne({ reference: fields.reference }).lean();
+    if (verifiedReference) return res.status(409).json({ success: false, error: 'Esta referencia ya fue utilizada en otro pedido.' });
+    const existing = await Order.findOne({ reference: fields.reference, manualReview: true, email: fields.email }).sort({ createdAt: -1 });
+    if (existing) return res.status(200).json({ success: true, manualReview: true, orderId: existing.orderId, order: existing, reused: true });
+    fields.manualReview = true;
+    fields.manualReviewReason = 'No se encontró coincidencia durante los 2 minutos de verificación automática.';
+    fields.paymentVerificationStatus = 'manual_review';
+    fields.paymentVerified = false;
+    fields.status = 'Pendiente';
+    fields.paymentMethod = 'Pago Móvil — revisión manual';
+    const order = await Order.create(fields);
+    console.log(`[Pago Móvil] Pedido ${order.orderId} enviado a revisión manual; referencia ${fields.reference}.`);
+    res.status(201).json({ success: true, manualReview: true, orderId: order.orderId, order, message: 'Pedido guardado para revisión manual.' });
+  } catch (err) {
+    if (err instanceof multer.MulterError) return res.status(400).json({ success: false, error: 'El comprobante supera el tamaño permitido de 5 MB.' });
+    console.error('[Revisión manual] Error:', err.message);
+    res.status(500).json({ success: false, error: 'No se pudo guardar el pedido para revisión manual.' });
   }
 });
 
