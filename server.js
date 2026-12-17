@@ -906,6 +906,23 @@ async function resolveAuthoritativePaymentAmount(body) {
   return { amountBs: Math.max(0, Number((subtotal - discount).toFixed(2))), source: 'catalog', quantity, product, selectedPackage, couponCode, discountBs: Number(discount.toFixed(2)) };
 }
 
+// Email syntax only; this does not verify ownership or a Supercell account.
+function validSupercellEmail(value) {
+  return typeof value === 'string' && value.length <= 254 &&
+    /^[^\s@]+@[^\s@.]+(?:\.[^\s@.]+)+$/.test(value);
+}
+async function normalizeOrderProduct(fields) {
+  if (!fields.productId) return 'Falta el identificador del producto.';
+  const product = await Product.findOne({ productId: fields.productId }).lean();
+  if (!product) return 'Producto no encontrado en el catálogo.';
+  fields.productName = product.name;
+  fields.category = product.category;
+  if (['clashofclans', 'clashroyale'].includes(fields.productId) && !validSupercellEmail(fields.email)) {
+    return 'Indica un correo válido para Supercell ID.';
+  }
+  return null;
+}
+
 function orderFieldsFromBody(body, user, ip, receiptImage = '') {
   const email = cleanEmail(body.email || body.identifier || user?.email || '');
   return {
@@ -951,6 +968,8 @@ app.post('/api/pedidos', paymentLimiter, optionalAuth, async (req, res) => {
     if (!fields.packageType) return res.status(400).json({ success: false, error: 'Falta seleccionar el paquete.' });
     if (!(fields.amountBs > 0)) return res.status(400).json({ success: false, error: 'El monto del pedido no es válido.' });
     if (req.user && fields.email !== req.user.email) return res.status(403).json({ success: false, error: 'El correo del pedido debe coincidir con tu sesión.' });
+    const productError = await normalizeOrderProduct(fields);
+    if (productError) return res.status(400).json({ success: false, ok: false, error: productError, mensaje: productError });
     const order = await Order.create(fields);
     await sendAdminPush('Nuevo pedido en STRIX', `${order.orderId} · ${order.productName || order.productId} · Bs ${Number(order.amountBs || 0).toFixed(2)}`, '/admin.html?pedido=' + encodeURIComponent(order.orderId), 'pedido-' + order.orderId);
     res.status(201).json({ success: true, orderId: order.orderId, message: 'Pedido recibido y enviado a revisión.', order });
@@ -1037,6 +1056,8 @@ app.post('/api/verificar-pago', paymentVerifyLimiter, optionalAuth, upload.singl
     fields.paymentVerificationStatus = 'verified';
     if (pricing.source === 'catalog') fields.couponCode = pricing.couponCode || '';
     fields.paymentVerification = { provider: 'Google Apps Script', verifiedAt: new Date(), response: providerData };
+    const productError = await normalizeOrderProduct(fields);
+    if (productError) return res.status(400).json({ success: false, ok: false, error: productError, mensaje: productError });
     const order = await Order.create(fields);
     await sendAdminPush('Pago confirmado automáticamente', `${order.orderId} · ${order.productName || order.productId} · Bs ${Number(order.amountBs || 0).toFixed(2)}`, '/admin.html?pedido=' + encodeURIComponent(order.orderId), 'pago-' + order.orderId);
     try {
@@ -1093,6 +1114,8 @@ app.post('/api/pedidos/revision-manual', manualReviewLimiter, optionalAuth, uplo
     fields.paymentVerified = false;
     fields.status = 'Pendiente';
     fields.paymentMethod = 'Pago Móvil — revisión manual';
+    const productError = await normalizeOrderProduct(fields);
+    if (productError) return res.status(400).json({ success: false, ok: false, error: productError, mensaje: productError });
     const order = await Order.create(fields);
     await sendAdminPush('Pedido requiere revisión manual', `${order.orderId} · ${order.productName || order.productId} · Bs ${Number(order.amountBs || 0).toFixed(2)}`, '/admin.html?pedido=' + encodeURIComponent(order.orderId), 'revision-' + order.orderId);
     console.log(`[Pago Móvil] Pedido ${order.orderId} enviado a revisión manual; referencia ${fields.reference}.`);
