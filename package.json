@@ -22,6 +22,7 @@
     "helmet": "^8.0.0",
     "jsonwebtoken": "^9.0.2",
     "mongoose": "^9.13.4",
-    "multer": "^2.0.2"
+    "multer": "^2.0.2",
+    "web-push": "^3.6.7"
   }
 }
