@@ -71,6 +71,8 @@ const generalLimiter = rateLimit({ windowMs: 15 * 60 * 1000, limit: 400, standar
 const authLimiter = rateLimit({ windowMs: 15 * 60 * 1000, limit: 20, standardHeaders: 'draft-8', legacyHeaders: false, message: { success: false, message: 'Demasiados intentos. Prueba de nuevo más tarde.' } });
 const verifyLimiter = rateLimit({ windowMs: 60 * 1000, limit: 15, standardHeaders: 'draft-8', legacyHeaders: false });
 const paymentLimiter = rateLimit({ windowMs: 10 * 60 * 1000, limit: 10, standardHeaders: 'draft-8', legacyHeaders: false });
+const paymentVerifyLimiter = rateLimit({ windowMs: 10 * 60 * 1000, limit: 30, standardHeaders: 'draft-8', legacyHeaders: false, message: { ok: false, success: false, retryable: true, mensaje: 'Estamos verificando tu pago. Continúa esperando.' } });
+const manualReviewLimiter = rateLimit({ windowMs: 10 * 60 * 1000, limit: 5, standardHeaders: 'draft-8', legacyHeaders: false, message: { success: false, error: 'Ya recibimos demasiadas solicitudes. Contacta con soporte si necesitas ayuda.' } });
 const visitorPingLimiter = rateLimit({windowMs:60000,limit:30,standardHeaders:'draft-8',legacyHeaders:false,message:{success:false,error:'Demasiadas señales de actividad.'}});
 app.use('/api', generalLimiter);
 
@@ -980,7 +982,7 @@ app.post('/api/admin/test/pedidos', ...adminOnly, async (req, res) => {
   }
 });
 
-app.post('/api/verificar-pago', paymentLimiter, optionalAuth, upload.single('comprobante'), async (req, res) => {
+app.post('/api/verificar-pago', paymentVerifyLimiter, optionalAuth, upload.single('comprobante'), async (req, res) => {
   try {
     if (!PAGO_MOVIL_SCRIPT_URL) return res.status(503).json({ ok: false, success: false, retryable: true, mensaje: 'La verificación automática no está disponible en este momento.' });
     const body = req.body || {};
@@ -1060,7 +1062,7 @@ app.post('/api/verificar-pago', paymentLimiter, optionalAuth, upload.single('com
 
 
 /* Si la búsqueda automática agota sus dos minutos, guardar el pedido para revisión humana. */
-app.post('/api/pedidos/revision-manual', paymentLimiter, optionalAuth, upload.single('comprobante'), async (req, res) => {
+app.post('/api/pedidos/revision-manual', manualReviewLimiter, optionalAuth, upload.single('comprobante'), async (req, res) => {
   try {
     const body = req.body || {};
     const fields = orderFieldsFromBody(body, req.user, req.clientIp, getReceipt(req));
