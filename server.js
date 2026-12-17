@@ -23,6 +23,7 @@ const multer = require('multer');
 const crypto = require('crypto');
 const { OAuth2Client } = require('google-auth-library');
 const { buildEmail } = require('./emailTemplates');
+const webpush = require('web-push');
 
 const app = express();
 app.disable('x-powered-by');
@@ -38,6 +39,11 @@ const PAGO_MOVIL_SCRIPT_URL = process.env.PAGO_MOVIL_SCRIPT_URL || '';
 const RESEND_API_KEY = process.env.RESEND_API_KEY || '';
 const EMAIL_FROM = process.env.EMAIL_FROM || '';
 const EMAIL_LOGO_URL = process.env.EMAIL_LOGO_URL || '';
+const VAPID_PUBLIC_KEY = process.env.VAPID_PUBLIC_KEY || '';
+const VAPID_PRIVATE_KEY = process.env.VAPID_PRIVATE_KEY || '';
+const VAPID_SUBJECT = process.env.VAPID_SUBJECT || 'https://strixstore.com';
+const PUSH_READY = Boolean(VAPID_PUBLIC_KEY && VAPID_PRIVATE_KEY);
+if (PUSH_READY) webpush.setVapidDetails(VAPID_SUBJECT, VAPID_PUBLIC_KEY, VAPID_PRIVATE_KEY);
 const FRONTEND_ORIGINS = (process.env.FRONTEND_ORIGINS || 'http://localhost:3000,http://127.0.0.1:3000,http://localhost:5500,http://127.0.0.1:5500')
   .split(',').map(v => v.trim()).filter(Boolean);
 const ADMIN_EMAIL = (process.env.ADMIN_EMAIL || '').trim().toLowerCase();
@@ -173,6 +179,16 @@ const orderSchema = new mongoose.Schema({
   updatedAt: { type: Date, default: Date.now }
 }, { minimize: false });
 const Order = mongoose.models.Order || mongoose.model('Order', orderSchema);
+
+const pushSubscriptionSchema = new mongoose.Schema({
+  endpoint: { type: String, required: true, unique: true },
+  keys: { p256dh: { type: String, required: true }, auth: { type: String, required: true } },
+  userId: { type: mongoose.Schema.Types.ObjectId, ref: 'UserAuth', default: null },
+  userAgent: { type: String, default: '' },
+  createdAt: { type: Date, default: Date.now },
+  updatedAt: { type: Date, default: Date.now }
+}, { minimize: false });
+const PushSubscription = mongoose.models.PushSubscription || mongoose.model('PushSubscription', pushSubscriptionSchema);
 
 const verificationLogSchema = new mongoose.Schema({
   ip: String,
@@ -394,6 +410,22 @@ function requireAdmin(req, res, next) {
 }
 const adminOnly = [requireAuth, requireAdmin];
 
+async function sendAdminPush(title, body, url = '/admin.html', tag = 'strix-admin') {
+  if (!PUSH_READY) return;
+  try {
+    const subscriptions = await PushSubscription.find({}).lean();
+    const payload = JSON.stringify({ title, body, url, tag, icon: '/favicon.png', badge: '/favicon.png' });
+    await Promise.all(subscriptions.map(async (item) => {
+      try {
+        await webpush.sendNotification({ endpoint: item.endpoint, keys: item.keys }, payload, { TTL: 60 * 60 });
+      } catch (err) {
+        if (err.statusCode === 404 || err.statusCode === 410) await PushSubscription.deleteOne({ _id: item._id });
+        else console.error('[Push] No se pudo enviar una notificación:', err.message);
+      }
+    }));
+  } catch (err) { console.error('[Push] Error preparando notificaciones:', err.message); }
+}
+
 // Comprueba IP bloqueada antes de procesar la petición. No bloquea health checks ni preflight.
 app.use(async (req, res, next) => {
   req.clientIp = String(req.ip || req.socket.remoteAddress || 'unknown').replace(/^::ffff:/, '');
@@ -430,6 +462,31 @@ function makeOrderId() {
 function publicUser(user) {
   return { id: String(user._id), nombre: user.nombre, email: user.email, telefono: user.telefono || '', foto: user.foto || '', role: user.role, totalCompras: user.totalCompras || 0, points: user.points || 0, createdAt: user.createdAt };
 }
+
+// -----------------------------------------------------------------------------
+// NOTIFICACIONES PUSH (solo administradores autenticados)
+// -----------------------------------------------------------------------------
+app.get('/api/push/public-key', (req, res) => {
+  if (!PUSH_READY) return res.status(503).json({ success: false, enabled: false, error: 'Las notificaciones todavía no están configuradas.' });
+  res.json({ success: true, enabled: true, publicKey: VAPID_PUBLIC_KEY });
+});
+app.post('/api/admin/push/subscribe', ...adminOnly, async (req, res) => {
+  if (!PUSH_READY) return res.status(503).json({ success: false, error: 'Las notificaciones todavía no están configuradas en el servidor.' });
+  const sub = req.body?.subscription;
+  if (!sub?.endpoint || !sub?.keys?.p256dh || !sub?.keys?.auth) return res.status(400).json({ success: false, error: 'Suscripción push no válida.' });
+  await PushSubscription.findOneAndUpdate(
+    { endpoint: sub.endpoint },
+    { $set: { keys: sub.keys, userId: req.user._id, userAgent: cleanText(req.headers['user-agent'], 300), updatedAt: new Date() } },
+    { upsert: true, new: true, setDefaultsOnInsert: true }
+  );
+  res.json({ success: true, message: 'Este dispositivo recibirá las notificaciones de STRIX.' });
+});
+app.delete('/api/admin/push/unsubscribe', ...adminOnly, async (req, res) => {
+  const endpoint = cleanText(req.body?.endpoint, 3000);
+  if (!endpoint) return res.status(400).json({ success: false, error: 'Falta el endpoint de suscripción.' });
+  await PushSubscription.deleteOne({ endpoint, userId: req.user._id });
+  res.json({ success: true });
+});
 
 // -----------------------------------------------------------------------------
 // HEALTH
@@ -886,6 +943,7 @@ app.post('/api/pedidos', paymentLimiter, optionalAuth, async (req, res) => {
     if (!(fields.amountBs > 0)) return res.status(400).json({ success: false, error: 'El monto del pedido no es válido.' });
     if (req.user && fields.email !== req.user.email) return res.status(403).json({ success: false, error: 'El correo del pedido debe coincidir con tu sesión.' });
     const order = await Order.create(fields);
+    await sendAdminPush('Nuevo pedido en STRIX', `${order.orderId} · ${order.productName || order.productId} · Bs ${Number(order.amountBs || 0).toFixed(2)}`, '/admin.html?pedido=' + encodeURIComponent(order.orderId), 'pedido-' + order.orderId);
     res.status(201).json({ success: true, orderId: order.orderId, message: 'Pedido recibido y enviado a revisión.', order });
   } catch (err) {
     console.error('[Pedidos] Error creando pedido:', err.message);
@@ -1025,6 +1083,7 @@ app.post('/api/pedidos/revision-manual', paymentLimiter, optionalAuth, upload.si
     fields.status = 'Pendiente';
     fields.paymentMethod = 'Pago Móvil — revisión manual';
     const order = await Order.create(fields);
+    await sendAdminPush('Pedido requiere revisión manual', `${order.orderId} · ${order.productName || order.productId} · Bs ${Number(order.amountBs || 0).toFixed(2)}`, '/admin.html?pedido=' + encodeURIComponent(order.orderId), 'revision-' + order.orderId);
     console.log(`[Pago Móvil] Pedido ${order.orderId} enviado a revisión manual; referencia ${fields.reference}.`);
     res.status(201).json({ success: true, manualReview: true, orderId: order.orderId, order, message: 'Pedido guardado para revisión manual.' });
   } catch (err) {
