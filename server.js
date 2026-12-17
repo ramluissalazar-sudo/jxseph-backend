@@ -1028,6 +1028,7 @@ app.post('/api/verificar-pago', paymentLimiter, optionalAuth, upload.single('com
     if (pricing.source === 'catalog') fields.couponCode = pricing.couponCode || '';
     fields.paymentVerification = { provider: 'Google Apps Script', verifiedAt: new Date(), response: providerData };
     const order = await Order.create(fields);
+    await sendAdminPush('Pago confirmado automáticamente', `${order.orderId} · ${order.productName || order.productId} · Bs ${Number(order.amountBs || 0).toFixed(2)}`, '/admin.html?pedido=' + encodeURIComponent(order.orderId), 'pago-' + order.orderId);
     try {
       await PaymentReference.create({ reference, amountBs, orderId: order.orderId, phone: fields.phone, providerResponse: providerData });
     } catch (duplicateErr) {
@@ -1188,7 +1189,10 @@ app.put('/api/admin/pedidos/:id', ...adminOnly, async (req, res) => {
     console.error('[Admin orders] Error:', err.message);
     return res.status(500).json({ success: false, error: 'No se pudo actualizar el pedido.' });
   } finally { await session.endSession(); }
-  if (newlyCompleted && updatedOrder && !updatedOrder.isTest) await sendOrderCompletedEmail(updatedOrder);
+  if (newlyCompleted && updatedOrder && !updatedOrder.isTest) {
+    await sendOrderCompletedEmail(updatedOrder);
+    await sendAdminPush('Pedido completado', `${updatedOrder.orderId} · ${updatedOrder.productName || updatedOrder.productId}`, '/admin.html?pedido=' + encodeURIComponent(updatedOrder.orderId), 'completado-' + updatedOrder.orderId);
+  }
   const fresh = await Order.findById(req.params.id).lean();
   res.json({ success: true, message: 'Pedido actualizado.', updatedOrder: fresh });
 });
