@@ -155,6 +155,7 @@ const orderSchema = new mongoose.Schema({
   reference: { type: String, default: '', index: true },
   receiptImage: { type: String, default: '' },
   paymentVerified: { type: Boolean, default: false },
+  isTest: { type: Boolean, default: false, index: true },
   paymentVerification: { type: mongoose.Schema.Types.Mixed, default: null },
   paymentMethod: { type: String, default: 'Pago Móvil' },
   status: { type: String, enum: ['Pendiente', 'Completado', 'Cancelado'], default: 'Pendiente', index: true },
@@ -311,6 +312,7 @@ const reviewSchema = new mongoose.Schema({
   avatarUrl: { type: String, default: '' },
   rating: { type: Number, required: true, min: 1, max: 5 },
   comment: { type: String, required: true, maxlength: 1200, trim: true },
+  isTest: { type: Boolean, default: false, index: true },
   createdAt: { type: Date, default: Date.now }
 });
 reviewSchema.index({ productId: 1, userId: 1 }, { unique: true });
@@ -880,6 +882,35 @@ app.post('/api/pedidos', paymentLimiter, optionalAuth, async (req, res) => {
   }
 });
 
+// Pedidos de prueba: solo admin; nunca pasan por el proveedor de pago ni generan puntos.
+app.post('/api/admin/test/pedidos', ...adminOnly, async (req, res) => {
+  try {
+    const productId = cleanText(req.body?.productId, 100);
+    const productName = cleanText(req.body?.productName, 160);
+    const packageType = cleanText(req.body?.packageType, 160);
+    const quantity = Math.max(1, Math.min(99, Number(req.body?.quantity || 1)));
+    const email = cleanEmail(req.body?.email);
+    if (!productId || !packageType) return res.status(400).json({ success: false, error: 'Selecciona un juego y un paquete.' });
+    if (email && !validEmail(email)) return res.status(400).json({ success: false, error: 'El correo no es válido.' });
+    const order = await Order.create({
+      orderId: makeOrderId(), userId: null, identifier: email, email,
+      phone: cleanText(req.body?.phone, 30), productId, productName,
+      category: cleanText(req.body?.category || 'games', 80),
+      uidFreeFire: cleanText(req.body?.uidFreeFire || req.body?.uid, 30),
+      playerName: cleanText(req.body?.playerName, 100),
+      packageType, quantity, amountBs: 0, discountBs: 0, couponCode: '',
+      reference: '', receiptImage: '', paymentVerified: false, isTest: true,
+      status: 'Pendiente', paymentMethod: 'PRUEBA — sin pago',
+      ipAddress: String(req.clientIp || '').slice(0, 64),
+      createdAt: new Date(), updatedAt: new Date()
+    });
+    res.status(201).json({ success: true, orderId: order.orderId, order, message: 'Pedido de prueba guardado. No se realizó ningún cobro.' });
+  } catch (err) {
+    console.error('[Prueba pedido]', err.message);
+    res.status(500).json({ success: false, error: 'No se pudo guardar el pedido de prueba.' });
+  }
+});
+
 app.post('/api/verificar-pago', paymentLimiter, optionalAuth, upload.single('comprobante'), async (req, res) => {
   try {
     if (!PAGO_MOVIL_SCRIPT_URL) return res.status(503).json({ ok: false, success: false, mensaje: 'La verificación de Pago Móvil no está configurada en el servidor.' });
@@ -1016,8 +1047,8 @@ app.put('/api/admin/pedidos/:id', ...adminOnly, async (req, res) => {
       if (status === 'Completado' && previousStatus !== 'Completado') {
         newlyCompleted = true;
         const email = cleanEmail(order.identifier || order.email);
-        if (email) await UserAuth.updateOne({ email }, { $inc: { totalCompras: 1 } }, { session });
-        if (!order.pointsAwarded && order.amountBs > 0 && email) {
+        if (!order.isTest && email) await UserAuth.updateOne({ email }, { $inc: { totalCompras: 1 } }, { session });
+        if (!order.isTest && !order.pointsAwarded && order.amountBs > 0 && email) {
           const product = order.productId ? await Product.findOne({ productId: order.productId }).session(session).lean() : null;
           const rate = product && product.pointsPer100Bs !== null && product.pointsPer100Bs !== undefined ? product.pointsPer100Bs : DEFAULT_POINTS_PER_100_BS;
           const points = Math.max(0, Math.floor((Number(order.amountBs) / 100) * Number(rate || 0)));
@@ -1215,6 +1246,26 @@ app.post('/api/productos/:productId/comentarios', requireAuth, async (req, res) 
     throw err;
   }
 });
+app.post('/api/admin/test/comentarios', ...adminOnly, async (req, res) => {
+  const productId = cleanText(req.body?.productId, 100);
+  const userName = cleanText(req.body?.userName || 'Cliente de prueba', 100);
+  const rating = Number(req.body?.rating);
+  const comment = cleanText(req.body?.comment, 1200);
+  if (!productId || !Number.isInteger(rating) || rating < 1 || rating > 5 || comment.length < 3) {
+    return res.status(400).json({ success: false, error: 'Selecciona el juego, una valoración y escribe al menos 3 caracteres.' });
+  }
+  try {
+    const review = await Review.create({
+      productId, userId: new mongoose.Types.ObjectId(), userName,
+      avatarUrl: '', rating, comment, isTest: true
+    });
+    res.status(201).json({ success: true, review, message: 'Comentario de prueba publicado.' });
+  } catch (err) {
+    console.error('[Prueba comentario]', err.message);
+    res.status(500).json({ success: false, error: 'No se pudo publicar el comentario de prueba.' });
+  }
+});
+
 app.delete('/api/admin/comentarios/:id', ...adminOnly, async (req, res) => {
   if (!validObjectId(req.params.id)) return res.status(400).json({ success: false, error: 'ID no válido.' });
   await Review.findByIdAndDelete(req.params.id);
