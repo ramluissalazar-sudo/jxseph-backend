@@ -917,7 +917,7 @@ async function normalizeOrderProduct(fields) {
   if (!product) return 'Producto no encontrado en el catálogo.';
   fields.productName = product.name;
   fields.category = product.category;
-  if (['clashofclans', 'clashroyale'].includes(fields.productId) && !validSupercellEmail(fields.email)) {
+  if (['clash-of-clans', 'clash-royale', 'clashofclans', 'clashroyale'].includes(fields.productId) && !validSupercellEmail(fields.email)) {
     return 'Indica un correo válido para Supercell ID.';
   }
   return null;
