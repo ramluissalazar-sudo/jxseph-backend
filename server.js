@@ -245,7 +245,9 @@ const paymentReferenceSchema = new mongoose.Schema({
   orderId: String,
   phone: String,
   verifiedAt: { type: Date, default: Date.now },
-  providerResponse: mongoose.Schema.Types.Mixed
+  providerResponse: mongoose.Schema.Types.Mixed,
+  deletedFromAdminAt: { type: Date, default: null },
+  deletedFromAdminBy: { type: String, default: '' }
 });
 const PaymentReference = mongoose.models.PaymentReference || mongoose.model('PaymentReference', paymentReferenceSchema);
 
@@ -1906,8 +1908,18 @@ app.patch('/api/admin/usuarios/:id', ...adminOnly, async (req, res) => {
   res.json({ success: true, user });
 });
 app.get('/api/admin/pagos', ...adminOnly, async (req, res) => {
-  const payments = await PaymentReference.find().sort({ verifiedAt: -1 }).limit(500).lean();
+  const payments = await PaymentReference.find({ deletedFromAdminAt: null }).sort({ verifiedAt: -1 }).limit(500).lean();
   res.json({ success: true, payments });
+});
+app.delete('/api/admin/pagos/:id', ...adminOnly, async (req, res) => {
+  if (!validObjectId(req.params.id)) return res.status(400).json({ success: false, error: 'ID de pago no válido.' });
+  const payment = await PaymentReference.findOneAndUpdate(
+    { _id: req.params.id, deletedFromAdminAt: null },
+    { $set: { deletedFromAdminAt: new Date(), deletedFromAdminBy: req.user?.email || 'admin' } },
+    { new: true }
+  );
+  if (!payment) return res.status(404).json({ success: false, error: 'El pago no existe o ya fue eliminado de la lista.' });
+  res.json({ success: true, message: 'Pago eliminado de la lista. El pedido y el bloqueo de la referencia se conservaron.' });
 });
 app.get('/api/admin/stats', ...adminOnly, async (req, res) => {
   const [users, orders, completed, pending, revenue, chats, reviews] = await Promise.all([
