@@ -1186,21 +1186,36 @@ async function sendManualReviewEmail(order) {
   );
   if (!claim.modifiedCount) return;
   const e = value => escapeHtml(String(value ?? '—'));
-  const isRoblox = String(order.productId || '').trim().toLowerCase() === 'roblox';
+  const productId = String(order.productId || '').trim().toLowerCase();
+  const isRoblox = productId === 'roblox';
+  const isPlayStation = productId === 'playstation';
   const rows = [
-    ...(isRoblox ? [] : [
+    ...(isPlayStation ? [
+      ['Producto', order.productName || 'PlayStation Gift Cards'],
+      ['Gift Card / denominación', order.packageType],
+      ['Cantidad', order.quantity || 1]
+    ] : isRoblox ? [
+      ['Producto', order.productName || 'Roblox'],
+      ['Paquete', order.packageType]
+    ] : [
       ['Nombre del jugador', order.playerName],
       ['ID del jugador', order.uidFreeFire || order.playerId || order.uid]
     ]),
-    ...(isRoblox ? [['Producto', order.productName || 'Roblox'], ['Paquete', order.packageType]] : []),
     ['ID del pedido', order.orderId],
     ['Correo', order.email],
     ['Monto', 'Bs ' + Number(order.amountBs || 0).toFixed(2)],
     ['Referencia', order.reference]
   ].map(([label,value]) => '<tr><td style="padding:9px 0;color:#b8c0b4">'+label+'</td><td style="padding:9px 0;text-align:right;color:#fff;font-weight:bold">'+e(value)+'</td></tr>').join('');
-  const html = brandedEmail('Tu pedido está en revisión', '<p style="color:#b8c0b4;line-height:1.6">No pudimos validar tu pago automáticamente. Nuestro equipo revisará tu comprobante lo antes posible. Te enviaremos otro correo cuando se complete tu pedido.</p><table role="presentation" style="width:100%;border-collapse:collapse">'+rows+'</table><p style="color:#b8c0b4">Gracias por confiar en STRIX STORE.</p><a style="color:#c6ff00" href="https://strixstore.com">strixstore.com</a>');
+  const emailTitle = isPlayStation ? 'Tu Gift Card PlayStation está en revisión' : 'Tu pedido está en revisión';
+  const emailIntro = isPlayStation
+    ? 'Recibimos tu compra de Gift Card PlayStation. No pudimos validar el pago automáticamente, así que nuestro equipo revisará tu comprobante. Te enviaremos otro correo cuando tu Gift Card esté lista.'
+    : 'No pudimos validar tu pago automáticamente. Nuestro equipo revisará tu comprobante lo antes posible. Te enviaremos otro correo cuando se complete tu pedido.';
+  const emailSubject = isPlayStation
+    ? 'Gift Card PlayStation '+order.orderId+' en revisión | STRIX STORE'
+    : 'Pedido '+order.orderId+' en revisión | STRIX STORE';
+  const html = brandedEmail(emailTitle, '<p style="color:#b8c0b4;line-height:1.6">'+emailIntro+'</p><table role="presentation" style="width:100%;border-collapse:collapse">'+rows+'</table><p style="color:#b8c0b4">Gracias por confiar en STRIX STORE.</p><a style="color:#c6ff00" href="https://strixstore.com">strixstore.com</a>');
   try {
-    await sendTransactionalEmail({to:order.email,subject:'Pedido '+order.orderId+' en revisión | STRIX STORE',html});
+    await sendTransactionalEmail({to:order.email,subject:emailSubject,html});
     await Order.updateOne({ _id: order._id }, { $set: { 'reviewEmailDelivery.status': 'sent', 'reviewEmailDelivery.sentAt': new Date(), 'reviewEmailDelivery.lastError': '' } });
   } catch(err) {
     await Order.updateOne({ _id: order._id }, { $set: { 'reviewEmailDelivery.status': 'error', 'reviewEmailDelivery.lastError': cleanText(err.message, 400) } });
