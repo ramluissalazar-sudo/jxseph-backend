@@ -326,18 +326,6 @@ const DEFAULT_PLAYSTATION_PACKAGES = [
   { packageId: 'ps-100', name: 'PSN Card 100$', description: 'Saldo PlayStation de 100 USD', priceBs: 114515.40, active: true, stock: -1 }
 ];
 
-const DEFAULT_STEAM_PACKAGES = [
-  { packageId: 'steam-045', name: 'Steam Wallet $0.45', description: 'Saldo Steam de 0.45 USD', priceBs: 700, active: true, stock: -1 },
-  { packageId: 'steam-120', name: 'Steam Wallet $1.20', description: 'Saldo Steam de 1.20 USD', priceBs: 1710, active: true, stock: -1 },
-  { packageId: 'steam-245', name: 'Steam Wallet $2.45', description: 'Saldo Steam de 2.45 USD', priceBs: 3540, active: true, stock: -1 },
-  { packageId: 'steam-520', name: 'Steam Wallet $5.20', description: 'Saldo Steam de 5.20 USD', priceBs: 7570, active: true, stock: -1 },
-  { packageId: 'steam-1010', name: 'Steam Wallet $10.10', description: 'Saldo Steam de 10.10 USD', priceBs: 13550, active: true, stock: -1 },
-  { packageId: 'steam-2520', name: 'Steam Wallet $25.20', description: 'Saldo Steam de 25.20 USD', priceBs: 31980, active: true, stock: -1 },
-  { packageId: 'steam-5040', name: 'Steam Wallet $50.40', description: 'Saldo Steam de 50.40 USD', priceBs: 62000, active: true, stock: -1 },
-  { packageId: 'steam-7560', name: 'Steam Wallet $75.60', description: 'Saldo Steam de 75.60 USD', priceBs: 92000, active: true, stock: -1 },
-  { packageId: 'steam-10080', name: 'Steam Wallet $100.80', description: 'Saldo Steam de 100.80 USD', priceBs: 114000, active: true, stock: -1 }
-];
-
 const pointsLedgerSchema = new mongoose.Schema({
   userId: { type: mongoose.Schema.Types.ObjectId, ref: 'UserAuth', required: true, index: true },
   email: { type: String, lowercase: true, trim: true },
@@ -2007,12 +1995,6 @@ async function initializeDatabase() {
   await Product.updateOne(
     { productId: 'playstation', $or: [{ packages: { $exists: false } }, { packages: { $size: 0 } }] },
     { $set: { packages: DEFAULT_PLAYSTATION_PACKAGES, updatedAt: new Date() } }
-  );
-  // Inicializa los paquetes Steam solo si el producto aún no tiene paquetes.
-  // Los precios editados posteriormente desde el panel se conservan.
-  await Product.updateOne(
-    { productId: 'steam', $or: [{ packages: { $exists: false } }, { packages: { $size: 0 } }] },
-    { $set: { packages: DEFAULT_STEAM_PACKAGES, updatedAt: new Date() } }
   );
   if (ADMIN_EMAIL && ADMIN_PASSWORD) {
     let admin = await UserAuth.findOne({ email: ADMIN_EMAIL }).select('+passwordHash +password');
