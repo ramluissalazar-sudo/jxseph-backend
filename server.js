@@ -1083,7 +1083,7 @@ app.post('/api/verificar-pago', paymentVerifyLimiter, optionalAuth, upload.singl
     if (!fields.email || !validEmail(fields.email)) return res.status(400).json({ ok: false, success: false, mensaje: 'Debes indicar un correo válido.' });
     if (!fields.productId && !fields.productName) return res.status(400).json({ ok: false, success: false, mensaje: 'Falta identificar el producto.' });
     if (!fields.packageType) return res.status(400).json({ ok: false, success: false, mensaje: 'Falta seleccionar el paquete.' });
-    if (req.user && fields.email !== req.user.email) return res.status(403).json({ ok: false, success: false, mensaje: 'El correo debe coincidir con tu sesión.' });
+    if (req.user && fields.email !== req.user.email && fields.productId !== 'clash-of-clans') return res.status(403).json({ ok: false, success: false, mensaje: 'El correo debe coincidir con tu sesión.' });
 
     fields.paymentVerified = true;
     fields.paymentVerificationStatus = 'verified';
@@ -1123,7 +1123,7 @@ app.post('/api/verificar-pago', paymentVerifyLimiter, optionalAuth, upload.singl
 });
 
 
-/* Si la búsqueda automática agota sus 50 segundos, guardar el pedido para revisión humana. */
+/* Si la búsqueda automática agota sus 30 segundos, guardar el pedido para revisión humana. */
 app.post('/api/pedidos/revision-manual', manualReviewLimiter, optionalAuth, upload.single('comprobante'), async (req, res) => {
   try {
     const body = req.body || {};
@@ -1134,7 +1134,7 @@ app.post('/api/pedidos/revision-manual', manualReviewLimiter, optionalAuth, uplo
     if (!(fields.amountBs > 0)) return res.status(400).json({ success: false, error: 'El monto del pedido no es válido.' });
     if (!fields.receiptImage) return res.status(400).json({ success: false, error: 'Adjunta el comprobante para que el equipo pueda revisar el pago.' });
     if (!/^\d{6}$/.test(fields.reference)) return res.status(400).json({ success: false, error: 'La referencia debe contener seis dígitos.' });
-    if (req.user && fields.email !== req.user.email) return res.status(403).json({ success: false, error: 'El correo debe coincidir con tu sesión.' });
+    if (req.user && fields.email !== req.user.email && fields.productId !== 'clash-of-clans') return res.status(403).json({ success: false, error: 'El correo debe coincidir con tu sesión.' });
     const productStatus = fields.productId ? await Product.findOne({ productId: fields.productId }).select('maintenance maintenanceMessage').lean() : null;
     if (productStatus?.maintenance) return res.status(423).json({ success: false, maintenance: true, error: productStatus.maintenanceMessage || 'Este juego está temporalmente en mantenimiento.' });
     const verifiedReference = await PaymentReference.findOne({ reference: fields.reference }).lean();
