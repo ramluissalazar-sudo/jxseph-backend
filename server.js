@@ -323,13 +323,7 @@ const DEFAULT_XBOX_PACKAGES = [
   { packageId: 'xbox-50', name: 'Xbox Gift Card $50', description: 'Saldo Xbox de 50 USD', priceBs: 59000, active: true, stock: -1 },
   { packageId: 'xbox-100', name: 'Xbox Gift Card $100', description: 'Saldo Xbox de 100 USD', priceBs: 116000, active: true, stock: -1 }
 ];
-const DEFAULT_NINTENDO_PACKAGES = [
-  { packageId: 'nintendo-5', name: 'Nintendo Gift Card $5', description: 'Saldo Nintendo de 5 USD', priceBs: 6050, active: true, stock: -1 },
-  { packageId: 'nintendo-10', name: 'Nintendo Gift Card $10', description: 'Saldo Nintendo de 10 USD', priceBs: 11710, active: true, stock: -1 },
-  { packageId: 'nintendo-20', name: 'Nintendo Gift Card $20', description: 'Saldo Nintendo de 20 USD', priceBs: 23420, active: true, stock: -1 },
-  { packageId: 'nintendo-35', name: 'Nintendo Gift Card $35', description: 'Saldo Nintendo de 35 USD', priceBs: 41000, active: true, stock: -1 },
-  { packageId: 'nintendo-50', name: 'Nintendo Gift Card $50', description: 'Saldo Nintendo de 50 USD', priceBs: 58550, active: true, stock: -1 }
-];
+
 
 const DEFAULT_PLAYSTATION_PACKAGES = [
   { packageId: 'ps-1', name: 'PSN Card 1$', description: 'Saldo PlayStation de 1 USD', priceBs: 1648.08, active: true, stock: -1 },
@@ -2030,11 +2024,7 @@ async function initializeDatabase() {
     { productId: 'xbox', $or: [{ packages: { $exists: false } }, { packages: { $size: 0 } }] },
     { $set: { packages: DEFAULT_XBOX_PACKAGES, updatedAt: new Date() } }
   );
-  // Inicializa Nintendo solo si todavía no tiene paquetes; conserva los cambios del panel Admin.
-  await Product.updateOne(
-    { productId: 'nintendo', $or: [{ packages: { $exists: false } }, { packages: { $size: 0 } }] },
-    { $set: { packages: DEFAULT_NINTENDO_PACKAGES, updatedAt: new Date() } }
-  );
+
   if (ADMIN_EMAIL && ADMIN_PASSWORD) {
     let admin = await UserAuth.findOne({ email: ADMIN_EMAIL }).select('+passwordHash +password');
     if (!admin) {
