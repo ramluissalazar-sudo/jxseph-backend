@@ -952,8 +952,8 @@ function orderFieldsFromBody(body, user, ip, receiptImage = '') {
     productId: cleanText(body.productId || body.productoId, 100),
     productName: cleanText(body.productName || body.nombreProducto || body.producto, 160),
     category: cleanText(body.category || body.categoria, 80),
-    uidFreeFire: cleanText(body.uidFreeFire || body.uid || body.idJugador, 30),
-    playerName: cleanText(body.playerName || body.nombreJugador, 100),
+    uidFreeFire: String(body.productId || body.productoId || '').toLowerCase() === 'roblox' ? '' : cleanText(body.uidFreeFire || body.uid || body.idJugador, 30),
+    playerName: String(body.productId || body.productoId || '').toLowerCase() === 'roblox' ? '' : cleanText(body.playerName || body.nombreJugador, 100),
     packageId: cleanText(body.packageId || body.paqueteId, 100),
     packageType: cleanText(body.packageType || body.paquete || body.nombrePaquete, 160),
     quantity: Math.max(1, Math.min(99, Number(body.quantity || body.cantidad || 1))),
@@ -1174,9 +1174,13 @@ async function sendManualReviewEmail(order) {
   );
   if (!claim.modifiedCount) return;
   const e = value => escapeHtml(String(value ?? '—'));
+  const isRoblox = String(order.productId || '').trim().toLowerCase() === 'roblox';
   const rows = [
-    ['Nombre del jugador', order.playerName],
-    ['ID del jugador', order.uidFreeFire || order.playerId || order.uid],
+    ...(isRoblox ? [] : [
+      ['Nombre del jugador', order.playerName],
+      ['ID del jugador', order.uidFreeFire || order.playerId || order.uid]
+    ]),
+    ...(isRoblox ? [['Producto', order.productName || 'Roblox'], ['Paquete', order.packageType]] : []),
     ['ID del pedido', order.orderId],
     ['Correo', order.email],
     ['Monto', 'Bs ' + Number(order.amountBs || 0).toFixed(2)],
