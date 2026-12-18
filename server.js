@@ -323,6 +323,13 @@ const DEFAULT_XBOX_PACKAGES = [
   { packageId: 'xbox-50', name: 'Xbox Gift Card $50', description: 'Saldo Xbox de 50 USD', priceBs: 59000, active: true, stock: -1 },
   { packageId: 'xbox-100', name: 'Xbox Gift Card $100', description: 'Saldo Xbox de 100 USD', priceBs: 116000, active: true, stock: -1 }
 ];
+const DEFAULT_NINTENDO_PACKAGES = [
+  { packageId: 'nintendo-5', name: 'Nintendo Gift Card $5', description: 'Saldo Nintendo de 5 USD', priceBs: 6050, active: true, stock: -1 },
+  { packageId: 'nintendo-10', name: 'Nintendo Gift Card $10', description: 'Saldo Nintendo de 10 USD', priceBs: 11710, active: true, stock: -1 },
+  { packageId: 'nintendo-20', name: 'Nintendo Gift Card $20', description: 'Saldo Nintendo de 20 USD', priceBs: 23420, active: true, stock: -1 },
+  { packageId: 'nintendo-35', name: 'Nintendo Gift Card $35', description: 'Saldo Nintendo de 35 USD', priceBs: 41000, active: true, stock: -1 },
+  { packageId: 'nintendo-50', name: 'Nintendo Gift Card $50', description: 'Saldo Nintendo de 50 USD', priceBs: 58550, active: true, stock: -1 }
+];
 
 const DEFAULT_PLAYSTATION_PACKAGES = [
   { packageId: 'ps-1', name: 'PSN Card 1$', description: 'Saldo PlayStation de 1 USD', priceBs: 1648.08, active: true, stock: -1 },
@@ -1213,6 +1220,7 @@ async function sendManualReviewEmail(order) {
   const isPlayStation = productId === 'playstation';
   const isSteam = productId === 'steam';
   const isXbox = productId === 'xbox';
+  const isNintendo = productId === 'nintendo';
   const isClashOfClans = productId === 'clash-of-clans' || productId === 'clashofclans';
   const rows = [
     ...(isClashOfClans ? [
@@ -1221,9 +1229,9 @@ async function sendManualReviewEmail(order) {
       ['Cantidad', order.quantity || 1],
       ['Correo del Supercell ID', order.email],
       ['Teléfono de contacto', order.phone]
-    ] : (isPlayStation || isSteam || isXbox) ? [
-      ['Producto', order.productName || (isSteam ? 'Steam Gift Cards' : isXbox ? 'Xbox Gift Cards' : 'PlayStation Gift Cards')],
-      [isSteam ? 'Saldo Steam / denominación' : isXbox ? 'Saldo Xbox / denominación' : 'Gift Card / denominación', order.packageType],
+    ] : (isPlayStation || isSteam || isXbox || isNintendo) ? [
+      ['Producto', order.productName || (isSteam ? 'Steam Gift Cards' : isXbox ? 'Xbox Gift Cards' : isNintendo ? 'Nintendo Gift Cards' : 'PlayStation Gift Cards')],
+      [isSteam ? 'Saldo Steam / denominación' : isXbox ? 'Saldo Xbox / denominación' : isNintendo ? 'Saldo Nintendo / denominación' : 'Gift Card / denominación', order.packageType],
       ['Cantidad', order.quantity || 1]
     ] : isRoblox ? [
       ['Producto', order.productName || 'Roblox'],
@@ -1236,10 +1244,10 @@ async function sendManualReviewEmail(order) {
     ...(!isClashOfClans ? [['Correo', order.email]] : []),
     ['Monto', 'Bs ' + Number(order.amountBs || 0).toFixed(2)],
     ['Referencia', order.reference]
-  ].map(([label,value]) => isPlayStation || isClashOfClans || isSteam || isXbox
+  ].map(([label,value]) => isPlayStation || isClashOfClans || isSteam || isXbox || isNintendo
     ? '<tr><td colspan="2" style="padding:12px 14px;border-bottom:1px solid #293029;background:#151b15;width:100%;box-sizing:border-box"><div style="font-size:11px;letter-spacing:.7px;text-transform:uppercase;color:#9ca895;margin-bottom:5px">'+label+'</div><div style="font-size:14px;line-height:1.5;color:#fff;font-weight:bold;text-align:left;overflow-wrap:anywhere;word-break:break-word;white-space:normal;max-width:100%">'+e(value)+'</div></td></tr>'
     : '<tr><td style="padding:9px 0;color:#b8c0b4">'+label+'</td><td style="padding:9px 0;text-align:right;color:#fff;font-weight:bold">'+e(value)+'</td></tr>').join('');
-  const emailTitle = isClashOfClans ? 'Tu pedido de Clash of Clans está en revisión' : isPlayStation ? 'Tu Gift Card PlayStation está en revisión'  : isSteam ? 'Tu saldo Steam está en revisión' : isXbox ? 'Tu Gift Card Xbox está en revisión' : 'Tu pedido está en revisión';
+  const emailTitle = isClashOfClans ? 'Tu pedido de Clash of Clans está en revisión' : isPlayStation ? 'Tu Gift Card PlayStation está en revisión'  : isSteam ? 'Tu saldo Steam está en revisión' : isXbox ? 'Tu Gift Card Xbox está en revisión' : isNintendo ? 'Tu Gift Card Nintendo está en revisión' : 'Tu pedido está en revisión';
   const emailIntro = isClashOfClans
     ? 'Recibimos tu compra de Clash of Clans. No pudimos validar el pago automáticamente, así que nuestro equipo revisará tu comprobante. Te enviaremos una actualización cuando el pedido sea procesado.'
     : isPlayStation
@@ -1248,7 +1256,9 @@ async function sendManualReviewEmail(order) {
         ? 'Recibimos tu compra de saldo Steam. No pudimos validar el pago automáticamente, así que nuestro equipo revisará tu comprobante. Te enviaremos otro correo cuando el saldo esté listo.'
         : isXbox
           ? 'Recibimos tu compra de Gift Card Xbox. No pudimos validar el pago automáticamente, así que nuestro equipo revisará tu comprobante. Te enviaremos otro correo cuando tu Gift Card esté lista.'
-          : 'No pudimos validar tu pago automáticamente. Nuestro equipo revisará tu comprobante lo antes posible. Te enviaremos otro correo cuando se complete tu pedido.';
+          : isNintendo
+             ? 'Recibimos tu compra de Gift Card Nintendo. No pudimos validar el pago automáticamente, así que nuestro equipo revisará tu comprobante. Te enviaremos otro correo cuando tu Gift Card esté lista.'
+             : 'No pudimos validar tu pago automáticamente. Nuestro equipo revisará tu comprobante lo antes posible. Te enviaremos otro correo cuando se complete tu pedido.';
   const emailSubject = isClashOfClans
     ? 'Clash of Clans '+order.orderId+' en revisión | STRIX STORE'
     : isPlayStation
@@ -1257,13 +1267,16 @@ async function sendManualReviewEmail(order) {
         ? 'Steam Wallet '+order.orderId+' en revisión | STRIX STORE'
         : isXbox
           ? 'Xbox Gift Card '+order.orderId+' en revisión | STRIX STORE'
-          : 'Pedido '+order.orderId+' en revisión | STRIX STORE';
+          : isNintendo
+             ? 'Nintendo Gift Card '+order.orderId+' en revisión | STRIX STORE'
+             : 'Pedido '+order.orderId+' en revisión | STRIX STORE';
   const playStationHeader = isPlayStation ? '<div style="text-align:center;margin:4px 0 18px"><i class="fa-brands fa-playstation" style="font-size:38px;color:#c6ff00;line-height:1"></i><div style="margin-top:8px;font-size:12px;letter-spacing:1.5px;color:#c6ff00;font-weight:bold">PLAYSTATION GIFT CARDS</div></div>' : '';
   const steamHeader = isSteam ? '<div style="text-align:center;margin:4px 0 18px"><img src="https://strixstore.com/images/giftcards/steam.png" alt="Steam" width="92" height="92" style="display:block;width:92px;height:92px;max-width:100%;object-fit:contain;margin:0 auto 10px"><div style="font-size:12px;letter-spacing:1.5px;color:#c6ff00;font-weight:bold">STEAM WALLET</div></div>' : '';
   const xboxHeader = isXbox ? '<div style="text-align:center;margin:4px 0 18px"><img src="https://strixstore.com/images/giftcards/xbox.png" alt="Xbox" width="92" height="92" style="display:block;width:92px;height:92px;max-width:100%;object-fit:contain;margin:0 auto 10px"><div style="font-size:12px;letter-spacing:1.5px;color:#c6ff00;font-weight:bold">XBOX GIFT CARDS</div></div>' : '';
+  const nintendoHeader = isNintendo ? '<div style="text-align:center;margin:4px 0 18px"><img src="https://strixstore.com/images/giftcards/nintendo.png" alt="Nintendo" width="92" height="92" style="display:block;width:92px;height:92px;max-width:100%;object-fit:contain;margin:0 auto 10px"><div style="font-size:12px;letter-spacing:1.5px;color:#c6ff00;font-weight:bold">NINTENDO GIFT CARDS</div></div>' : '';
   const clashHeader = isClashOfClans ? '<div style="text-align:center;margin:4px 0 18px"><img src="https://strixstore.com/images/games/clash-of-clans.png" alt="Clash of Clans" width="92" height="92" style="display:block;width:92px;height:92px;max-width:100%;object-fit:contain;margin:0 auto 10px"><div style="font-size:12px;letter-spacing:1.5px;color:#c6ff00;font-weight:bold">CLASH OF CLANS</div></div>' : '';
   const detailsTable = '<table role="presentation" cellpadding="0" cellspacing="0" style="table-layout:fixed;width:100%;max-width:100%;border-collapse:separate;border-spacing:0;border:1px solid #293029;border-radius:12px;overflow:hidden;box-sizing:border-box">'+rows+'</table>';
-  const html = brandedEmail(emailTitle, clashHeader+playStationHeader+steamHeader+xboxHeader+'<p style="color:#b8c0b4;line-height:1.7;margin:0 0 20px;overflow-wrap:anywhere">'+emailIntro+'</p>'+detailsTable+'<p style="color:#b8c0b4;line-height:1.6;margin-top:20px">Gracias por confiar en STRIX STORE.</p><p style="text-align:center;margin:22px 0 0"><a style="color:#c6ff00;text-decoration:none" href="https://strixstore.com">strixstore.com</a></p>', {centerLogo:isPlayStation||isClashOfClans||isSteam||isXbox,playstationIcon:isPlayStation});
+  const html = brandedEmail(emailTitle, clashHeader+playStationHeader+steamHeader+xboxHeader+nintendoHeader+'<p style="color:#b8c0b4;line-height:1.7;margin:0 0 20px;overflow-wrap:anywhere">'+emailIntro+'</p>'+detailsTable+'<p style="color:#b8c0b4;line-height:1.6;margin-top:20px">Gracias por confiar en STRIX STORE.</p><p style="text-align:center;margin:22px 0 0"><a style="color:#c6ff00;text-decoration:none" href="https://strixstore.com">strixstore.com</a></p>', {centerLogo:isPlayStation||isClashOfClans||isSteam||isXbox||isNintendo,playstationIcon:isPlayStation});
   try {
     await sendTransactionalEmail({to:order.email,subject:emailSubject,html});
     await Order.updateOne({ _id: order._id }, { $set: { 'reviewEmailDelivery.status': 'sent', 'reviewEmailDelivery.sentAt': new Date(), 'reviewEmailDelivery.lastError': '' } });
@@ -2016,6 +2029,11 @@ async function initializeDatabase() {
   await Product.updateOne(
     { productId: 'xbox', $or: [{ packages: { $exists: false } }, { packages: { $size: 0 } }] },
     { $set: { packages: DEFAULT_XBOX_PACKAGES, updatedAt: new Date() } }
+  );
+  // Inicializa Nintendo solo si todavía no tiene paquetes; conserva los cambios del panel Admin.
+  await Product.updateOne(
+    { productId: 'nintendo', $or: [{ packages: { $exists: false } }, { packages: { $size: 0 } }] },
+    { $set: { packages: DEFAULT_NINTENDO_PACKAGES, updatedAt: new Date() } }
   );
   if (ADMIN_EMAIL && ADMIN_PASSWORD) {
     let admin = await UserAuth.findOne({ email: ADMIN_EMAIL }).select('+passwordHash +password');
