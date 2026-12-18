@@ -1219,10 +1219,10 @@ async function sendManualReviewEmail(order) {
       ['ID del jugador', order.uidFreeFire || order.playerId || order.uid]
     ]),
     ['ID del pedido', order.orderId],
-    ['Correo', order.email],
+    ...(!isClashOfClans ? [['Correo', order.email]] : []),
     ['Monto', 'Bs ' + Number(order.amountBs || 0).toFixed(2)],
     ['Referencia', order.reference]
-  ].map(([label,value]) => isPlayStation
+  ].map(([label,value]) => isPlayStation || isClashOfClans
     ? '<tr><td colspan="2" style="padding:12px 14px;border-bottom:1px solid #293029;background:#151b15;width:100%;box-sizing:border-box"><div style="font-size:11px;letter-spacing:.7px;text-transform:uppercase;color:#9ca895;margin-bottom:5px">'+label+'</div><div style="font-size:14px;line-height:1.5;color:#fff;font-weight:bold;text-align:left;overflow-wrap:anywhere;word-break:break-word;white-space:normal;max-width:100%">'+e(value)+'</div></td></tr>'
     : '<tr><td style="padding:9px 0;color:#b8c0b4">'+label+'</td><td style="padding:9px 0;text-align:right;color:#fff;font-weight:bold">'+e(value)+'</td></tr>').join('');
   const emailTitle = isClashOfClans ? 'Tu pedido de Clash of Clans está en revisión' : isPlayStation ? 'Tu Gift Card PlayStation está en revisión' : 'Tu pedido está en revisión';
