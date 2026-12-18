@@ -1183,9 +1183,16 @@ function escapeHtml(value) {
   return String(value ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 }
 async function sendManualReviewEmail(order) {
+  const staleSendingBefore = new Date(Date.now() - 5 * 60 * 1000);
   const claim = await Order.updateOne(
-    { _id: order._id, 'reviewEmailDelivery.status': { $nin: ['sent', 'sending'] } },
-    { $set: { 'reviewEmailDelivery.status': 'sending', 'reviewEmailDelivery.lastAttemptAt': new Date() } }
+    {
+      _id: order._id,
+      $or: [
+        { 'reviewEmailDelivery.status': { $nin: ['sent', 'sending'] } },
+        { 'reviewEmailDelivery.status': 'sending', 'reviewEmailDelivery.lastAttemptAt': { $lt: staleSendingBefore } }
+      ]
+    },
+    { $set: { 'reviewEmailDelivery.status': 'sending', 'reviewEmailDelivery.lastAttemptAt': new Date(), 'reviewEmailDelivery.lastError': '' } }
   );
   if (!claim.modifiedCount) return;
   const e = value => escapeHtml(String(value ?? '—'));
