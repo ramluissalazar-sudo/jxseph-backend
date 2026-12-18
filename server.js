@@ -312,6 +312,18 @@ const DEFAULT_ROBLOX_PACKAGES = [
   { packageId: 'rbx-1000', name: '1.000 Robux', description: '1.000 Robux', priceBs: 12000, active: true }
 ];
 
+const DEFAULT_PLAYSTATION_PACKAGES = [
+  { packageId: 'ps-1', name: 'PSN Card 1$', description: 'Saldo PlayStation de 1 USD', priceBs: 1648.08, active: true, stock: -1 },
+  { packageId: 'ps-2', name: 'PSN Card 2$', description: 'Saldo PlayStation de 2 USD', priceBs: 2943.00, active: true, stock: -1 },
+  { packageId: 'ps-5', name: 'PSN Card 5$', description: 'Saldo PlayStation de 5 USD', priceBs: 7946.64, active: true, stock: -1 },
+  { packageId: 'ps-10', name: 'PSN Card 10$', description: 'Saldo PlayStation de 10 USD', priceBs: 12949.20, active: true, stock: -1 },
+  { packageId: 'ps-20', name: 'PSN Card 20$', description: 'Saldo PlayStation de 20 USD', priceBs: 24599.12, active: true, stock: -1 },
+  { packageId: 'ps-25', name: 'PSN Card 25$', description: 'Saldo PlayStation de 25 USD', priceBs: 29235.52, active: true, stock: -1 },
+  { packageId: 'ps-50', name: 'PSN Card 50$', description: 'Saldo PlayStation de 50 USD', priceBs: 57257.70, active: true, stock: -1 },
+  { packageId: 'ps-75', name: 'PSN Card 75$', description: 'Saldo PlayStation de 75 USD', priceBs: 85325.20, active: true, stock: -1 },
+  { packageId: 'ps-100', name: 'PSN Card 100$', description: 'Saldo PlayStation de 100 USD', priceBs: 114515.40, active: true, stock: -1 }
+];
+
 const pointsLedgerSchema = new mongoose.Schema({
   userId: { type: mongoose.Schema.Types.ObjectId, ref: 'UserAuth', required: true, index: true },
   email: { type: String, lowercase: true, trim: true },
@@ -1918,6 +1930,12 @@ async function initializeDatabase() {
   await Product.updateOne(
     { productId: 'roblox', $or: [{ packages: { $exists: false } }, { packages: { $size: 0 } }] },
     { $set: { packages: DEFAULT_ROBLOX_PACKAGES, updatedAt: new Date() } }
+  );
+  // Inicializa las Gift Cards de PlayStation solo si aún no tienen paquetes.
+  // Si ya editaste precios o paquetes desde el panel, se conservan tal cual.
+  await Product.updateOne(
+    { productId: 'playstation', $or: [{ packages: { $exists: false } }, { packages: { $size: 0 } }] },
+    { $set: { packages: DEFAULT_PLAYSTATION_PACKAGES, updatedAt: new Date() } }
   );
   if (ADMIN_EMAIL && ADMIN_PASSWORD) {
     let admin = await UserAuth.findOne({ email: ADMIN_EMAIL }).select('+passwordHash +password');
