@@ -314,15 +314,7 @@ const DEFAULT_ROBLOX_PACKAGES = [
   { packageId: 'rbx-1000', name: '1.000 Robux', description: '1.000 Robux', priceBs: 12000, active: true }
 ];
 
-const DEFAULT_XBOX_PACKAGES = [
-  { packageId: 'xbox-5', name: 'Xbox Gift Card $5', description: 'Saldo Xbox de 5 USD', priceBs: 6490, active: true, stock: -1 },
-  { packageId: 'xbox-10', name: 'Xbox Gift Card $10', description: 'Saldo Xbox de 10 USD', priceBs: 12700, active: true, stock: -1 },
-  { packageId: 'xbox-15', name: 'Xbox Gift Card $15', description: 'Saldo Xbox de 15 USD', priceBs: 19050, active: true, stock: -1 },
-  { packageId: 'xbox-20', name: 'Xbox Gift Card $20', description: 'Saldo Xbox de 20 USD', priceBs: 25400, active: true, stock: -1 },
-  { packageId: 'xbox-25', name: 'Xbox Gift Card $25', description: 'Saldo Xbox de 25 USD', priceBs: 31750, active: true, stock: -1 },
-  { packageId: 'xbox-50', name: 'Xbox Gift Card $50', description: 'Saldo Xbox de 50 USD', priceBs: 59000, active: true, stock: -1 },
-  { packageId: 'xbox-100', name: 'Xbox Gift Card $100', description: 'Saldo Xbox de 100 USD', priceBs: 116000, active: true, stock: -1 }
-];
+
 
 
 const DEFAULT_PLAYSTATION_PACKAGES = [
@@ -2019,11 +2011,7 @@ async function initializeDatabase() {
     { productId: 'playstation', $or: [{ packages: { $exists: false } }, { packages: { $size: 0 } }] },
     { $set: { packages: DEFAULT_PLAYSTATION_PACKAGES, updatedAt: new Date() } }
   );
-  // Inicializa Xbox solo si todavía no tiene paquetes; conserva los cambios del panel Admin.
-  await Product.updateOne(
-    { productId: 'xbox', $or: [{ packages: { $exists: false } }, { packages: { $size: 0 } }] },
-    { $set: { packages: DEFAULT_XBOX_PACKAGES, updatedAt: new Date() } }
-  );
+
 
   if (ADMIN_EMAIL && ADMIN_PASSWORD) {
     let admin = await UserAuth.findOne({ email: ADMIN_EMAIL }).select('+passwordHash +password');
