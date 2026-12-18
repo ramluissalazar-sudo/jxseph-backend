@@ -631,9 +631,12 @@ async function sendTransactionalEmail({ to, subject, html }) {
   if (!response.ok) throw new Error(result.message || `Resend respondió ${response.status}`);
   return result;
 }
-function brandedEmail(title, body) {
-  const logo = EMAIL_LOGO_URL ? `<img src="${escapeHtml(EMAIL_LOGO_URL)}" alt="STRIX" style="max-width:150px;max-height:55px">` : '<strong style="font-size:26px;letter-spacing:2px;color:#fff">STRI<span style="color:#c6ff00">X</span></strong>';
-  return `<!doctype html><html><body style="margin:0;background:#090b09;color:#f4f6f1;font-family:Arial,sans-serif;padding:32px 12px"><div style="max-width:560px;margin:auto;background:#111511;border:1px solid #293029;border-radius:16px;overflow:hidden"><div style="padding:28px">${logo}</div><div style="height:3px;background:#c6ff00"></div><div style="padding:30px 28px"><h1 style="font-size:23px">${escapeHtml(title)}</h1>${body}<p style="margin-top:28px;font-weight:bold">STRIX Store</p></div></div></body></html>`;
+function brandedEmail(title, body, options = {}) {
+  const logo = EMAIL_LOGO_URL ? `<img src="${escapeHtml(EMAIL_LOGO_URL)}" alt="STRIX" style="display:block;width:150px;max-width:100%;max-height:55px;margin:0 auto">` : '<strong style="display:block;text-align:center;font-size:26px;letter-spacing:2px;color:#fff">STRI<span style="color:#c6ff00">X</span></strong>';
+  const centered = options.centerLogo === true;
+  const iconCss = options.playstationIcon ? '<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.2/css/brands.min.css">' : '';
+  const headerStyle = centered ? 'padding:26px 20px;text-align:center' : 'padding:28px';
+  return `<!doctype html><html><head><meta charset="utf-8">${iconCss}</head><body style="margin:0;background:#090b09;color:#f4f6f1;font-family:Arial,sans-serif;padding:24px 10px"><div style="width:100%;max-width:560px;margin:0 auto;background:#111511;border:1px solid #293029;border-radius:16px;overflow:hidden;box-sizing:border-box"><div style="${headerStyle}">${logo}</div><div style="height:3px;background:#c6ff00"></div><div style="padding:26px 20px;box-sizing:border-box"><h1 style="font-size:22px;line-height:1.3;margin:0 0 16px;overflow-wrap:anywhere">${escapeHtml(title)}</h1>${body}<p style="margin-top:28px;font-weight:bold">STRIX Store</p></div></div></body></html>`;
 }
 
 // Solicitar código de verificación de correo (6 dígitos, 10 minutos, cooldown 60 s).
@@ -1205,7 +1208,9 @@ async function sendManualReviewEmail(order) {
     ['Correo', order.email],
     ['Monto', 'Bs ' + Number(order.amountBs || 0).toFixed(2)],
     ['Referencia', order.reference]
-  ].map(([label,value]) => '<tr><td style="padding:9px 0;color:#b8c0b4">'+label+'</td><td style="padding:9px 0;text-align:right;color:#fff;font-weight:bold">'+e(value)+'</td></tr>').join('');
+  ].map(([label,value]) => isPlayStation
+    ? '<tr><td colspan="2" style="padding:12px 14px;border-bottom:1px solid #293029;background:#151b15;width:100%;box-sizing:border-box"><div style="font-size:11px;letter-spacing:.7px;text-transform:uppercase;color:#9ca895;margin-bottom:5px">'+label+'</div><div style="font-size:14px;line-height:1.5;color:#fff;font-weight:bold;text-align:left;overflow-wrap:anywhere;word-break:break-word;white-space:normal;max-width:100%">'+e(value)+'</div></td></tr>'
+    : '<tr><td style="padding:9px 0;color:#b8c0b4">'+label+'</td><td style="padding:9px 0;text-align:right;color:#fff;font-weight:bold">'+e(value)+'</td></tr>').join('');
   const emailTitle = isPlayStation ? 'Tu Gift Card PlayStation está en revisión' : 'Tu pedido está en revisión';
   const emailIntro = isPlayStation
     ? 'Recibimos tu compra de Gift Card PlayStation. No pudimos validar el pago automáticamente, así que nuestro equipo revisará tu comprobante. Te enviaremos otro correo cuando tu Gift Card esté lista.'
@@ -1213,7 +1218,9 @@ async function sendManualReviewEmail(order) {
   const emailSubject = isPlayStation
     ? 'Gift Card PlayStation '+order.orderId+' en revisión | STRIX STORE'
     : 'Pedido '+order.orderId+' en revisión | STRIX STORE';
-  const html = brandedEmail(emailTitle, '<p style="color:#b8c0b4;line-height:1.6">'+emailIntro+'</p><table role="presentation" style="width:100%;border-collapse:collapse">'+rows+'</table><p style="color:#b8c0b4">Gracias por confiar en STRIX STORE.</p><a style="color:#c6ff00" href="https://strixstore.com">strixstore.com</a>');
+  const playStationHeader = isPlayStation ? '<div style="text-align:center;margin:4px 0 18px"><i class="fa-brands fa-playstation" style="font-size:38px;color:#c6ff00;line-height:1"></i><div style="margin-top:8px;font-size:12px;letter-spacing:1.5px;color:#c6ff00;font-weight:bold">PLAYSTATION GIFT CARDS</div></div>' : '';
+  const detailsTable = '<table role="presentation" cellpadding="0" cellspacing="0" style="table-layout:fixed;width:100%;max-width:100%;border-collapse:separate;border-spacing:0;border:1px solid #293029;border-radius:12px;overflow:hidden;box-sizing:border-box">'+rows+'</table>';
+  const html = brandedEmail(emailTitle, playStationHeader+'<p style="color:#b8c0b4;line-height:1.7;margin:0 0 20px;overflow-wrap:anywhere">'+emailIntro+'</p>'+detailsTable+'<p style="color:#b8c0b4;line-height:1.6;margin-top:20px">Gracias por confiar en STRIX STORE.</p><p style="text-align:center;margin:22px 0 0"><a style="color:#c6ff00;text-decoration:none" href="https://strixstore.com">strixstore.com</a></p>', {centerLogo:isPlayStation,playstationIcon:isPlayStation});
   try {
     await sendTransactionalEmail({to:order.email,subject:emailSubject,html});
     await Order.updateOne({ _id: order._id }, { $set: { 'reviewEmailDelivery.status': 'sent', 'reviewEmailDelivery.sentAt': new Date(), 'reviewEmailDelivery.lastError': '' } });
