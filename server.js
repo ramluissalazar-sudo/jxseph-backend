@@ -317,6 +317,19 @@ const DEFAULT_ROBLOX_PACKAGES = [
 
 
 
+const DEFAULT_ENEBA_PACKAGES = [
+  { packageId: 'eneba-185', name: 'Eneba Gift Card 1.85 USD', description: 'Saldo Eneba de 1.85 USD', priceBs: 2810, active: true, stock: -1 },
+  { packageId: 'eneba-3', name: 'Eneba Gift Card 3 USD', description: 'Saldo Eneba de 3 USD', priceBs: 3950, active: true, stock: -1 },
+  { packageId: 'eneba-5', name: 'Eneba Gift Card 5 USD', description: 'Saldo Eneba de 5 USD', priceBs: 6870, active: true, stock: -1 },
+  { packageId: 'eneba-10', name: 'Eneba Gift Card 10 USD', description: 'Saldo Eneba de 10 USD', priceBs: 13170, active: true, stock: -1 },
+  { packageId: 'eneba-20', name: 'Eneba Gift Card 20 USD', description: 'Saldo Eneba de 20 USD', priceBs: 25180, active: true, stock: -1 },
+  { packageId: 'eneba-25', name: 'Eneba Gift Card 25 USD', description: 'Saldo Eneba de 25 USD', priceBs: 31480, active: true, stock: -1 },
+  { packageId: 'eneba-50', name: 'Eneba Gift Card 50 USD', description: 'Saldo Eneba de 50 USD', priceBs: 62950, active: true, stock: -1 },
+  { packageId: 'eneba-100', name: 'Eneba Gift Card 100 USD', description: 'Saldo Eneba de 100 USD', priceBs: 125900, active: true, stock: -1 },
+  { packageId: 'eneba-150', name: 'Eneba Gift Card 150 USD', description: 'Saldo Eneba de 150 USD', priceBs: 188850, active: true, stock: -1 },
+  { packageId: 'eneba-200', name: 'Eneba Gift Card 200 USD', description: 'Saldo Eneba de 200 USD', priceBs: 251800, active: true, stock: -1 }
+];
+
 const DEFAULT_PLAYSTATION_PACKAGES = [
   { packageId: 'ps-1', name: 'PSN Card 1$', description: 'Saldo PlayStation de 1 USD', priceBs: 1648.08, active: true, stock: -1 },
   { packageId: 'ps-2', name: 'PSN Card 2$', description: 'Saldo PlayStation de 2 USD', priceBs: 2943.00, active: true, stock: -1 },
@@ -2018,6 +2031,12 @@ async function initializeDatabase() {
     { $set: { packages: DEFAULT_PLAYSTATION_PACKAGES, updatedAt: new Date() } }
   );
 
+
+  // Inicializa Eneba solo si todavía no tiene paquetes; conserva los cambios del panel Admin.
+  await Product.updateOne(
+    { productId: 'eneba', $or: [{ packages: { $exists: false } }, { packages: { $size: 0 } }] },
+    { $set: { packages: DEFAULT_ENEBA_PACKAGES, updatedAt: new Date() } }
+  );
 
   if (ADMIN_EMAIL && ADMIN_PASSWORD) {
     let admin = await UserAuth.findOne({ email: ADMIN_EMAIL }).select('+passwordHash +password');
