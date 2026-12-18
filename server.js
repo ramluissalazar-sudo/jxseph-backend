@@ -173,6 +173,12 @@ const orderSchema = new mongoose.Schema({
   paymentMethod: { type: String, default: 'Pago Móvil' },
   status: { type: String, enum: ['Pendiente', 'Completado', 'Cancelado'], default: 'Pendiente', index: true },
   pointsAwarded: { type: Boolean, default: false },
+  reviewEmailDelivery: {
+    status: { type: String, default: 'not_sent' },
+    lastAttemptAt: { type: Date, default: null },
+    sentAt: { type: Date, default: null },
+    lastError: { type: String, default: '' }
+  },
   emailDelivery: {
     status: { type: String, default: 'not_sent' },
     sentAt: { type: Date, default: null },
@@ -1119,7 +1125,12 @@ app.post('/api/pedidos/revision-manual', manualReviewLimiter, optionalAuth, uplo
     const verifiedReference = await PaymentReference.findOne({ reference: fields.reference }).lean();
     if (verifiedReference) return res.status(409).json({ success: false, error: 'Esta referencia ya fue utilizada en otro pedido.' });
     const existing = await Order.findOne({ reference: fields.reference, manualReview: true, email: fields.email }).sort({ createdAt: -1 });
-    if (existing) return res.status(200).json({ success: true, manualReview: true, orderId: existing.orderId, order: existing, reused: true });
+    if (existing) {
+      if (existing.status === 'Pendiente' && existing.reviewEmailDelivery?.status !== 'sent') {
+        await sendManualReviewEmail(existing).catch(err => console.error('[Email revisión]', existing.orderId, err.message));
+      }
+      return res.status(200).json({ success: true, manualReview: true, orderId: existing.orderId, order: existing, reused: true });
+    }
     fields.manualReview = true;
     fields.manualReviewReason = 'No se encontró coincidencia durante los 30 segundos de verificación automática.';
     fields.paymentVerificationStatus = 'manual_review';
@@ -1157,6 +1168,11 @@ function escapeHtml(value) {
   return String(value ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 }
 async function sendManualReviewEmail(order) {
+  const claim = await Order.updateOne(
+    { _id: order._id, 'reviewEmailDelivery.status': { $nin: ['sent', 'sending'] } },
+    { $set: { 'reviewEmailDelivery.status': 'sending', 'reviewEmailDelivery.lastAttemptAt': new Date() } }
+  );
+  if (!claim.modifiedCount) return;
   const e = value => escapeHtml(String(value ?? '—'));
   const rows = [
     ['Nombre del jugador', order.playerName],
@@ -1167,8 +1183,13 @@ async function sendManualReviewEmail(order) {
     ['Referencia', order.reference]
   ].map(([label,value]) => '<tr><td style="padding:9px 0;color:#b8c0b4">'+label+'</td><td style="padding:9px 0;text-align:right;color:#fff;font-weight:bold">'+e(value)+'</td></tr>').join('');
   const html = brandedEmail('Tu pedido está en revisión', '<p style="color:#b8c0b4;line-height:1.6">No pudimos validar tu pago automáticamente. Nuestro equipo revisará tu comprobante lo antes posible. Te enviaremos otro correo cuando se complete tu pedido.</p><table role="presentation" style="width:100%;border-collapse:collapse">'+rows+'</table><p style="color:#b8c0b4">Gracias por confiar en STRIX STORE.</p><a style="color:#c6ff00" href="https://strixstore.com">strixstore.com</a>');
-  try { await sendTransactionalEmail({to:order.email,subject:'Pedido '+order.orderId+' en revisión | STRIX STORE',html}); }
-  catch(err) { console.error('[Email revisión]', order.orderId, err.message); }
+  try {
+    await sendTransactionalEmail({to:order.email,subject:'Pedido '+order.orderId+' en revisión | STRIX STORE',html});
+    await Order.updateOne({ _id: order._id }, { $set: { 'reviewEmailDelivery.status': 'sent', 'reviewEmailDelivery.sentAt': new Date(), 'reviewEmailDelivery.lastError': '' } });
+  } catch(err) {
+    await Order.updateOne({ _id: order._id }, { $set: { 'reviewEmailDelivery.status': 'error', 'reviewEmailDelivery.lastError': cleanText(err.message, 400) } });
+    console.error('[Email revisión]', order.orderId, err.message);
+  }
 }
 
 async function sendOrderCompletedEmail(order) {
