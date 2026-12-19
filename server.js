@@ -2047,6 +2047,7 @@ const DEFAULT_CATALOG=[
 
 async function initializeDatabase() {
   try { await PushSubscription.collection.dropIndex('endpoint_1'); } catch (_) {}
+  await PushSubscription.updateMany({ audience: { $exists: false } }, { $set: { audience: 'admin', orderIds: [] } });
   await GameStatus.bulkWrite(DEFAULT_GAMES.map(([gameId, name]) => ({ updateOne: { filter: { gameId }, update: { $setOnInsert: { gameId, name, maintenance: false } }, upsert: true } })));
   await Product.bulkWrite(DEFAULT_CATALOG.map(product=>({
     updateOne:{filter:{productId:product.productId},update:{$setOnInsert:product},upsert:true}
