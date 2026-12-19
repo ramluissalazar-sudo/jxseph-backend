@@ -1065,7 +1065,7 @@ app.post('/api/pedidos', paymentLimiter, optionalAuth, async (req, res) => {
     const order = await Order.create(fields);
     const pushToken = await createOrderPushToken(order);
     await sendAdminPush('Nuevo pedido en STRIX', `${order.orderId} · ${order.productName || order.productId} · Bs ${Number(order.amountBs || 0).toFixed(2)}`, '/admin.html?pedido=' + encodeURIComponent(order.orderId), 'pedido-' + order.orderId);
-    res.status(201).json({ success: true, orderId: order.orderId, message: 'Pedido recibido y enviado a revisión.', order });
+    res.status(201).json({ success: true, orderId: order.orderId, pushToken, message: 'Pedido recibido y enviado a revisión.', order });
   } catch (err) {
     console.error('[Pedidos] Error creando pedido:', err.message);
     res.status(500).json({ success: false, error: 'No se pudo guardar el pedido.' });
