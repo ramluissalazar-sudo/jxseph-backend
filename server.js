@@ -1044,6 +1044,52 @@ function orderFieldsFromBody(body, user, ip, receiptImage = '') {
   };
 }
 
+// Feed público de actividad: solo pedidos reales pagados/verificados y datos de producto aptos.
+app.get('/api/public/live-purchases', async (req, res) => {
+  try {
+    res.set('Cache-Control', 'no-store, max-age=0');
+    const since = new Date(Date.now() - 7 * 24 * 60 * 60 * 1000);
+    const orders = await Order.find({
+      isTest: { $ne: true },
+      createdAt: { $gte: since },
+      $or: [
+        { status: 'Completado' },
+        { paymentVerified: true },
+        { paymentVerificationStatus: { $in: ['verified', 'manual_verified'] } }
+      ]
+    }).sort({ createdAt: -1 }).limit(8)
+      .select('email productId productName category packageType createdAt').lean();
+    const items = orders.map(order => {
+      const email = String(order.email || '');
+      const at = email.lastIndexOf('@');
+      const local = at > 0 ? email.slice(0, at) : '';
+      const domain = at > 0 ? email.slice(at + 1) : '';
+      const maskedEmail = local ? local.slice(0, Math.min(2, local.length)) + '***@' + domain : 'Cliente STRIX';
+      return {
+        email: maskedEmail,
+        product: cleanText(order.productName || order.productId || 'Producto STRIX', 100),
+        package: cleanText(order.packageType || '', 100),
+        createdAt: order.createdAt
+      };
+    });
+    const demoProducts = await Product.find({ active: true, maintenance: { $ne: true }, soldOut: { $ne: true } })
+      .select('productId name category packages').lean();
+    res.json({
+      success: true,
+      items,
+      demoProducts: demoProducts.map(product => ({
+        id: product.productId,
+        name: product.name,
+        category: product.category,
+        packages: (product.packages || []).filter(pkg => pkg.active !== false && !pkg.soldOut).map(pkg => pkg.name).filter(Boolean).slice(0, 8)
+      }))
+    });
+  } catch (err) {
+    console.error('[Compras en vivo] Error:', err.message);
+    res.status(500).json({ success: false, items: [], demoProducts: [] });
+  }
+});
+
 app.post('/api/pedidos', paymentLimiter, optionalAuth, async (req, res) => {
   try {
     const receipt = getReceipt(req);
