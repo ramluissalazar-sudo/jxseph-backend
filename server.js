@@ -172,6 +172,8 @@ const orderSchema = new mongoose.Schema({
   paymentVerification: { type: mongoose.Schema.Types.Mixed, default: null },
   paymentMethod: { type: String, default: 'Pago Móvil' },
   status: { type: String, enum: ['Pendiente', 'Completado', 'Cancelado'], default: 'Pendiente', index: true },
+  pushAccessTokenHash: { type: String, default: '', select: false },
+  pushAccessTokenExpiresAt: { type: Date, default: null, select: false },
   pointsAwarded: { type: Boolean, default: false },
   reviewEmailDelivery: {
     status: { type: String, default: 'not_sent' },
@@ -191,13 +193,16 @@ const orderSchema = new mongoose.Schema({
 const Order = mongoose.models.Order || mongoose.model('Order', orderSchema);
 
 const pushSubscriptionSchema = new mongoose.Schema({
-  endpoint: { type: String, required: true, unique: true },
+  endpoint: { type: String, required: true },
   keys: { p256dh: { type: String, required: true }, auth: { type: String, required: true } },
-  userId: { type: mongoose.Schema.Types.ObjectId, ref: 'UserAuth', default: null },
+  audience: { type: String, enum: ['admin', 'customer'], default: 'admin', index: true },
+  userId: { type: mongoose.Schema.Types.ObjectId, ref: 'UserAuth', default: null, index: true },
+  orderIds: { type: [String], default: [] },
   userAgent: { type: String, default: '' },
   createdAt: { type: Date, default: Date.now },
   updatedAt: { type: Date, default: Date.now }
 }, { minimize: false });
+pushSubscriptionSchema.index({ endpoint: 1, audience: 1, userId: 1 }, { unique: true, name: 'endpoint_audience_user_unique' });
 const PushSubscription = mongoose.models.PushSubscription || mongoose.model('PushSubscription', pushSubscriptionSchema);
 
 const verificationLogSchema = new mongoose.Schema({
@@ -457,17 +462,38 @@ const adminOnly = [requireAuth, requireAdmin];
 async function sendAdminPush(title, body, url = '/admin.html', tag = 'strix-admin') {
   if (!PUSH_READY) return;
   try {
-    const subscriptions = await PushSubscription.find({}).lean();
+    const admins = await UserAuth.find({ role: 'admin', active: { $ne: false } }).select('_id').lean();
+    if (!admins.length) return;
+    const subscriptions = await PushSubscription.find({ audience: 'admin', userId: { $in: admins.map(user => user._id) } }).lean();
     const payload = JSON.stringify({ title, body, url, tag, icon: '/favicon.png', badge: '/favicon.png' });
-    await Promise.all(subscriptions.map(async (item) => {
-      try {
-        await webpush.sendNotification({ endpoint: item.endpoint, keys: item.keys }, payload, { TTL: 60 * 60 });
-      } catch (err) {
-        if (err.statusCode === 404 || err.statusCode === 410) await PushSubscription.deleteOne({ _id: item._id });
-        else console.error('[Push] No se pudo enviar una notificación:', err.message);
-      }
+    await Promise.all(subscriptions.map(async item => {
+      try { await webpush.sendNotification({ endpoint: item.endpoint, keys: item.keys }, payload, { TTL: 3600 }); }
+      catch (err) { if (err.statusCode === 404 || err.statusCode === 410) await PushSubscription.deleteOne({ _id: item._id }); else console.error('[Push admin]', err.message); }
     }));
-  } catch (err) { console.error('[Push] Error preparando notificaciones:', err.message); }
+  } catch (err) { console.error('[Push admin] Error:', err.message); }
+}
+async function createOrderPushToken(order) {
+  const token = crypto.randomBytes(32).toString('hex');
+  order.pushAccessTokenHash = crypto.createHash('sha256').update(token).digest('hex');
+  order.pushAccessTokenExpiresAt = new Date(Date.now() + 30 * 24 * 60 * 60 * 1000);
+  await order.save();
+  return token;
+}
+async function sendCustomerOrderPush(order) {
+  if (!PUSH_READY || !order?.orderId) return;
+  try {
+    const subs = await PushSubscription.find({ audience: 'customer', orderIds: order.orderId }).lean();
+    const id = String(order.productId || '').toLowerCase(), category = String(order.category || '').toLowerCase();
+    let title = '¡Tu pedido está completado!', body = 'Tu pedido ' + order.orderId + ' fue completado con éxito.';
+    if (id === 'free-fire' || id === 'freefire') { title = '¡Recarga completada con éxito!'; body = 'Tu recarga de Free Fire ya fue procesada. Pedido: ' + order.orderId; }
+    else if (category.includes('gift') || ['playstation','xbox','nintendo','steam','eneba','discord-nitro'].includes(id)) { title = '¡Tu Gift Card está lista!'; body = 'El código de tu pedido ' + order.orderId + ' fue enviado a tu correo.'; }
+    else if (category.includes('subscription') || ['spotify','canva','duolingo','netflix','hbo-max','disney-plus'].includes(id)) { title = '¡Tu suscripción está lista!'; body = 'Tu pedido ' + order.orderId + ' fue completado. Revisa tu correo.'; }
+    const payload = JSON.stringify({ title, body, url: '/', tag: 'cliente-pedido-' + order.orderId, icon: '/favicon.png', badge: '/favicon.png' });
+    await Promise.all(subs.map(async item => {
+      try { await webpush.sendNotification({ endpoint: item.endpoint, keys: item.keys }, payload, { TTL: 3600 }); }
+      catch (err) { if (err.statusCode === 404 || err.statusCode === 410) await PushSubscription.deleteOne({ _id: item._id }); else console.error('[Push cliente]', err.message); }
+    }));
+  } catch (err) { console.error('[Push cliente] Error:', err.message); }
 }
 
 // Comprueba IP bloqueada antes de procesar la petición. No bloquea health checks ni preflight.
@@ -519,17 +545,33 @@ app.post('/api/admin/push/subscribe', ...adminOnly, async (req, res) => {
   const sub = req.body?.subscription;
   if (!sub?.endpoint || !sub?.keys?.p256dh || !sub?.keys?.auth) return res.status(400).json({ success: false, error: 'Suscripción push no válida.' });
   await PushSubscription.findOneAndUpdate(
-    { endpoint: sub.endpoint },
-    { $set: { keys: sub.keys, userId: req.user._id, userAgent: cleanText(req.headers['user-agent'], 300), updatedAt: new Date() } },
+    { endpoint: sub.endpoint, audience: 'admin', userId: req.user._id },
+    { $set: { keys: sub.keys, audience: 'admin', userId: req.user._id, orderIds: [], userAgent: cleanText(req.headers['user-agent'], 300), updatedAt: new Date() } },
     { upsert: true, new: true, setDefaultsOnInsert: true }
   );
-  res.json({ success: true, message: 'Este dispositivo recibirá las notificaciones de STRIX.' });
+  res.json({ success: true, message: 'Notificaciones administrativas activadas.' });
 });
 app.delete('/api/admin/push/unsubscribe', ...adminOnly, async (req, res) => {
   const endpoint = cleanText(req.body?.endpoint, 3000);
   if (!endpoint) return res.status(400).json({ success: false, error: 'Falta el endpoint de suscripción.' });
-  await PushSubscription.deleteOne({ endpoint, userId: req.user._id });
+  await PushSubscription.deleteOne({ endpoint, audience: 'admin', userId: req.user._id });
   res.json({ success: true });
+});
+app.post('/api/push/orders/:orderId/subscribe', async (req, res) => {
+  if (!PUSH_READY) return res.status(503).json({ success: false, error: 'Las notificaciones todavía no están configuradas.' });
+  const orderId = cleanText(req.params.orderId, 60), token = String(req.body?.pushToken || ''), sub = req.body?.subscription;
+  if (!orderId || !/^[a-f0-9]{64}$/i.test(token)) return res.status(400).json({ success: false, error: 'No se pudo validar el acceso a este pedido.' });
+  if (!sub?.endpoint || !sub?.keys?.p256dh || !sub?.keys?.auth) return res.status(400).json({ success: false, error: 'Suscripción push no válida.' });
+  const order = await Order.findOne({ orderId }).select('+pushAccessTokenHash +pushAccessTokenExpiresAt');
+  if (!order || !order.pushAccessTokenHash || !order.pushAccessTokenExpiresAt || order.pushAccessTokenExpiresAt < new Date()) return res.status(403).json({ success: false, error: 'El acceso a notificaciones de este pedido ha caducado.' });
+  const supplied = crypto.createHash('sha256').update(token).digest(), stored = Buffer.from(order.pushAccessTokenHash, 'hex');
+  if (stored.length !== supplied.length || !crypto.timingSafeEqual(stored, supplied)) return res.status(403).json({ success: false, error: 'No tienes permiso para recibir avisos de este pedido.' });
+  await PushSubscription.findOneAndUpdate(
+    { endpoint: sub.endpoint, audience: 'customer', userId: order.userId || null },
+    { $set: { keys: sub.keys, audience: 'customer', userId: order.userId || null, userAgent: cleanText(req.headers['user-agent'], 300), updatedAt: new Date() }, $addToSet: { orderIds: order.orderId } },
+    { upsert: true, new: true, setDefaultsOnInsert: true }
+  );
+  res.json({ success: true, message: 'Notificaciones activadas para este pedido.' });
 });
 
 // -----------------------------------------------------------------------------
@@ -1011,6 +1053,7 @@ app.post('/api/pedidos', paymentLimiter, optionalAuth, async (req, res) => {
     const productError = await normalizeOrderProduct(fields);
     if (productError) return res.status(400).json({ success: false, ok: false, error: productError, mensaje: productError });
     const order = await Order.create(fields);
+    const pushToken = await createOrderPushToken(order);
     await sendAdminPush('Nuevo pedido en STRIX', `${order.orderId} · ${order.productName || order.productId} · Bs ${Number(order.amountBs || 0).toFixed(2)}`, '/admin.html?pedido=' + encodeURIComponent(order.orderId), 'pedido-' + order.orderId);
     res.status(201).json({ success: true, orderId: order.orderId, message: 'Pedido recibido y enviado a revisión.', order });
   } catch (err) {
@@ -1099,6 +1142,7 @@ app.post('/api/verificar-pago', paymentVerifyLimiter, optionalAuth, upload.singl
     const productError = await normalizeOrderProduct(fields);
     if (productError) return res.status(400).json({ success: false, ok: false, error: productError, mensaje: productError });
     const order = await Order.create(fields);
+    const pushToken = await createOrderPushToken(order);
     await sendAdminPush('Pago confirmado automáticamente', `${order.orderId} · ${order.productName || order.productId} · Bs ${Number(order.amountBs || 0).toFixed(2)}`, '/admin.html?pedido=' + encodeURIComponent(order.orderId), 'pago-' + order.orderId);
     try {
       await PaymentReference.create({ reference, amountBs, orderId: order.orderId, phone: fields.phone, providerResponse: providerData });
@@ -1121,7 +1165,7 @@ app.post('/api/verificar-pago', paymentVerifyLimiter, optionalAuth, upload.singl
       if (!couponUpdate) console.warn(`[Cupón] El pago ${order.orderId} fue confirmado, pero no se pudo contabilizar el uso del cupón ${pricing.couponCode}. Revisar desde el panel.`);
     }
     console.log(`[Pago Móvil] Pago verificado. Pedido ${order.orderId}; referencia ${reference}; monto Bs ${amountBs}.`);
-    res.json({ ok: true, success: true, mensaje: 'Pago verificado. Tu pedido fue enviado a STRIX.', orderId: order.orderId, order });
+    res.json({ ok: true, success: true, mensaje: 'Pago verificado. Tu pedido fue enviado a STRIX.', orderId: order.orderId, pushToken, order });
   } catch (err) {
     if (err instanceof multer.MulterError) return res.status(400).json({ ok: false, success: false, mensaje: 'El comprobante supera el tamaño permitido de 5 MB.' });
     console.error('[Pago Móvil] Error:', err.message);
@@ -1151,7 +1195,8 @@ app.post('/api/pedidos/revision-manual', manualReviewLimiter, optionalAuth, uplo
       if (existing.status === 'Pendiente' && existing.reviewEmailDelivery?.status !== 'sent') {
         await sendManualReviewEmail(existing).catch(err => console.error('[Email revisión]', existing.orderId, err.message));
       }
-      return res.status(200).json({ success: true, manualReview: true, orderId: existing.orderId, order: existing, reused: true });
+      const pushToken = await createOrderPushToken(existing);
+      return res.status(200).json({ success: true, manualReview: true, orderId: existing.orderId, pushToken, order: existing, reused: true });
     }
     fields.manualReview = true;
     fields.manualReviewReason = 'No se encontró coincidencia durante los 30 segundos de verificación automática.';
@@ -1162,10 +1207,11 @@ app.post('/api/pedidos/revision-manual', manualReviewLimiter, optionalAuth, uplo
     const productError = await normalizeOrderProduct(fields);
     if (productError) return res.status(400).json({ success: false, ok: false, error: productError, mensaje: productError });
     const order = await Order.create(fields);
+    const pushToken = await createOrderPushToken(order);
     await sendManualReviewEmail(order);
     await sendAdminPush('Pedido requiere revisión manual', `${order.orderId} · ${order.productName || order.productId} · Bs ${Number(order.amountBs || 0).toFixed(2)}`, '/admin.html?pedido=' + encodeURIComponent(order.orderId), 'revision-' + order.orderId);
     console.log(`[Pago Móvil] Pedido ${order.orderId} enviado a revisión manual; referencia ${fields.reference}.`);
-    res.status(201).json({ success: true, manualReview: true, orderId: order.orderId, order, message: 'Pedido guardado para revisión manual.' });
+    res.status(201).json({ success: true, manualReview: true, orderId: order.orderId, pushToken, order, message: 'Pedido guardado para revisión manual.' });
   } catch (err) {
     if (err instanceof multer.MulterError) return res.status(400).json({ success: false, error: 'El comprobante supera el tamaño permitido de 5 MB.' });
     console.error('[Revisión manual] Error:', err.message);
@@ -1373,6 +1419,7 @@ app.put('/api/admin/pedidos/:id', ...adminOnly, async (req, res) => {
   } finally { await session.endSession(); }
   if (newlyCompleted && updatedOrder && !updatedOrder.isTest) {
     await sendOrderCompletedEmail(updatedOrder);
+    await sendCustomerOrderPush(updatedOrder);
     await sendAdminPush('Pedido completado', `${updatedOrder.orderId} · ${updatedOrder.productName || updatedOrder.productId}`, '/admin.html?pedido=' + encodeURIComponent(updatedOrder.orderId), 'completado-' + updatedOrder.orderId);
   }
   const fresh = await Order.findById(req.params.id).lean();
@@ -1999,6 +2046,7 @@ const DEFAULT_CATALOG=[
 ].map(([productId,name,category,image,rating,sales,popular])=>({productId,name,category,image,rating,sales,popular,active:true,maintenance:false}));
 
 async function initializeDatabase() {
+  try { await PushSubscription.collection.dropIndex('endpoint_1'); } catch (_) {}
   await GameStatus.bulkWrite(DEFAULT_GAMES.map(([gameId, name]) => ({ updateOne: { filter: { gameId }, update: { $setOnInsert: { gameId, name, maintenance: false } }, upsert: true } })));
   await Product.bulkWrite(DEFAULT_CATALOG.map(product=>({
     updateOne:{filter:{productId:product.productId},update:{$setOnInsert:product},upsert:true}
