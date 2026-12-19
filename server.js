@@ -932,6 +932,15 @@ app.post('/api/auth/google/access-token', authLimiter, async (req, res) => {
 
 app.get('/api/auth/usuario', requireAuth, async (req, res) => res.json({ success: true, user: publicUser(req.user) }));
 app.get('/api/auth/me', requireAuth, async (req, res) => res.json({ success: true, user: publicUser(req.user) }));
+app.get('/api/mi-cuenta/pedidos', requireAuth, async (req, res) => {
+  const orders = await Order.find({
+    isTest: { $ne: true },
+    $or: [{ userId: req.user._id }, { email: req.user.email }]
+  }).sort({ createdAt: -1 }).limit(200)
+    .select('orderId productId productName category packageType amountBs status createdAt paymentVerified paymentVerificationStatus').lean();
+  res.set('Cache-Control', 'no-store, max-age=0');
+  res.json({ success: true, orders });
+});
 app.put('/api/auth/usuario', requireAuth, async (req, res) => {
   const updates = {};
   if (req.body?.nombre !== undefined) updates.nombre = cleanText(req.body.nombre, 100);
