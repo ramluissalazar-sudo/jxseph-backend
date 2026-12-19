@@ -560,7 +560,7 @@ function loadFreeFireAccounts() {
 }
 async function processUidVerification(rawUid, ip) {
   const uid = cleanText(rawUid, 24);
-  if (!/^\\d{6,20}$/.test(uid)) {
+  if (!/^\d{6,20}$/.test(uid)) {
     await VerificationLog.create({ ip, uid, success: false, playerName: '', error: 'UID con formato no válido.' });
     return { valid: false, error: 'Introduce un UID numérico válido.' };
   }
@@ -573,46 +573,31 @@ async function processUidVerification(rawUid, ip) {
     const accounts = loadFreeFireAccounts();
     if (!accounts.length) return { valid: false, error: 'El servicio de verificación no está configurado.' };
 
-    const regions = ['US', 'SAC', 'NA', 'BR'];
     let playerName = '';
     for (const account of accounts) {
-      // Si el proveedor indica que esta credencial agotó su cuota, no volver a
-      // consumir intentos con ella en las demás regiones.
-      for (const region of regions) {
-        const url = new URL('https://proapis.hlgamingofficial.com/main/games/freefire/validation/api');
-        url.searchParams.set('sectionName', 'freefireValidation');
-        url.searchParams.set('useruid', account.useruid);
-        url.searchParams.set('api', account.apiKey);
-        url.searchParams.set('uid', uid);
-        url.searchParams.set('region', region);
-        try {
-          const response = await fetch(url, { signal: AbortSignal.timeout(12000) });
-          const body = await response.text();
-          if (!response.ok || body.trim().startsWith('<')) continue;
-          const data = JSON.parse(body);
-          const providerMessage = String(data.result?.message || data.message || '');
-          const quotaError =
-            data.error_code === 'QUOTA_LIMIT_REACHED' ||
-            data.status === 'quota_exceeded' ||
-            data.error === 'Auth Failed' ||
-            /quota.*(exhaust|limit)|credencial.*(agotada|no disponible)/i.test(providerMessage);
-          if (quotaError) {
-            console.warn('[Free Fire] Credencial sin cuota disponible; se prueba la siguiente cuenta.');
-            break;
-          }
-          if (data.result?.valid && data.result?.AccountName) {
-            playerName = cleanText(data.result.AccountName, 100);
-            console.log(`[Free Fire] UID confirmado en región ${region}.`);
-            break;
-          }
-        } catch (err) {
-          console.warn(`[Free Fire] Falló la consulta en región ${region}; se continúa:`, err.message);
+      const url = new URL('https://proapis.hlgamingofficial.com/main/games/freefire/validation/api');
+      url.searchParams.set('sectionName', 'freefireValidation');
+      url.searchParams.set('useruid', account.useruid);
+      url.searchParams.set('api', account.apiKey);
+      url.searchParams.set('uid', uid);
+      url.searchParams.set('region', 'US');
+      try {
+        const response = await fetch(url, { signal: AbortSignal.timeout(12000) });
+        const body = await response.text();
+        if (!response.ok || body.trim().startsWith('<')) continue;
+        const data = JSON.parse(body);
+        const quotaError = data.error_code === 'QUOTA_LIMIT_REACHED' || data.status === 'quota_exceeded' || data.error === 'Auth Failed';
+        if (quotaError) continue;
+        if (data.result?.valid && data.result?.AccountName) {
+          playerName = cleanText(data.result.AccountName, 100);
+          break;
         }
+      } catch (err) {
+        console.warn('[Free Fire] Una cuenta API falló; se prueba la siguiente:', err.message);
       }
-      if (playerName) break;
     }
     if (!playerName) {
-      await VerificationLog.create({ ip, uid, success: false, playerName: 'No encontrado', error: 'UID no válido, región no reconocida o cuentas API agotadas.' });
+      await VerificationLog.create({ ip, uid, success: false, playerName: 'No encontrado', error: 'UID no válido o cuentas API agotadas.' });
       return { valid: false, error: 'UID no válido o servicio temporalmente no disponible.' };
     }
     await CacheModel.updateOne({ uid }, { $setOnInsert: { uid, nombre: playerName } }, { upsert: true });
