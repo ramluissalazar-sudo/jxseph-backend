@@ -571,6 +571,16 @@ app.post('/api/push/orders/:orderId/subscribe', async (req, res) => {
     { $set: { keys: sub.keys, audience: 'customer', userId: order.userId || null, userAgent: cleanText(req.headers['user-agent'], 300), updatedAt: new Date() }, $addToSet: { orderIds: order.orderId } },
     { upsert: true, new: true, setDefaultsOnInsert: true }
   );
+  try {
+    await webpush.sendNotification({ endpoint: sub.endpoint, keys: sub.keys }, JSON.stringify({
+      title: 'Tu pedido está en revisión',
+      body: 'Un administrador lo verá lo antes posible. ID del pedido: ' + order.orderId,
+      url: '/', tag: 'cliente-pedido-recibido-' + order.orderId, icon: '/favicon.png', badge: '/favicon.png'
+    }), { TTL: 3600 });
+  } catch (err) {
+    if (err.statusCode === 404 || err.statusCode === 410) await PushSubscription.deleteOne({ endpoint: sub.endpoint, audience: 'customer', userId: order.userId || null });
+    else console.error('[Push cliente] No se pudo enviar la confirmación inicial:', err.message);
+  }
   res.json({ success: true, message: 'Notificaciones activadas para este pedido.' });
 });
 
