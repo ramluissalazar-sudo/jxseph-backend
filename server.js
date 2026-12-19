@@ -547,11 +547,11 @@ function loadFreeFireAccounts() {
   if (process.env.FREE_FIRE_API_ACCOUNTS) {
     try {
       const parsed = JSON.parse(process.env.FREE_FIRE_API_ACCOUNTS);
-      if (Array.isArray(parsed)) return parsed.filter(x => x && x.useruid && x.apiKey).slice(0, 5);
+      if (Array.isArray(parsed)) return parsed.filter(x => x && x.useruid && x.apiKey).slice(0, 6);
     } catch (err) { console.error('[Free Fire] FREE_FIRE_API_ACCOUNTS no contiene JSON válido.'); }
   }
   const list = [];
-  for (let i = 1; i <= 5; i++) {
+  for (let i = 1; i <= 6; i++) {
     const useruid = process.env[`FREE_FIRE_API_${i}_USERUID`];
     const apiKey = process.env[`FREE_FIRE_API_${i}_KEY`];
     if (useruid && apiKey) list.push({ useruid, apiKey });
