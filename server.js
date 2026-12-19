@@ -564,6 +564,7 @@ async function processUidVerification(rawUid, ip) {
     await VerificationLog.create({ ip, uid, success: false, playerName: '', error: 'UID con formato no válido.' });
     return { valid: false, error: 'Introduce un UID numérico válido.' };
   }
+
   try {
     const cached = await CacheModel.findOne({ uid }).lean();
     if (cached) {
@@ -574,96 +575,84 @@ async function processUidVerification(rawUid, ip) {
     const accounts = loadFreeFireAccounts();
     if (!accounts.length) return { valid: false, error: 'El servicio de verificación no está configurado.' };
 
-    // La API exige la región de la cuenta. Probamos los códigos globales documentados
-    // para no asumir que todos los jugadores pertenecen al servidor US.
-    const regions = ['us', 'br', 'sg', 'ru', 'id', 'tw', 'vn', 'th', 'me', 'pk', 'cis', 'bd', 'ind', 'eu', 'np'];
-    let playerName = '';
-    let matchedRegion = '';
+    // STRIX acepta únicamente cuentas del servidor US.
     let lastProviderIssue = 'Sin respuesta válida del proveedor';
-    let quotaOrAuthFailures = 0;
-
     for (const account of accounts) {
-      let accountUnavailable = false;
-      for (const region of regions) {
-        const url = new URL('https://proapis.hlgamingofficial.com/main/games/freefire/validation/api');
-        url.searchParams.set('sectionName', 'freefireValidation');
-        url.searchParams.set('useruid', account.useruid);
-        url.searchParams.set('api', account.apiKey);
-        url.searchParams.set('uid', uid);
-        url.searchParams.set('region', region);
+      const url = new URL('https://proapis.hlgamingofficial.com/main/games/freefire/validation/api');
+      url.searchParams.set('sectionName', 'freefireValidation');
+      url.searchParams.set('useruid', account.useruid);
+      url.searchParams.set('api', account.apiKey);
+      url.searchParams.set('uid', uid);
+      url.searchParams.set('region', 'US');
 
+      try {
+        const response = await fetch(url, { signal: AbortSignal.timeout(15000) });
+        const body = await response.text();
+        let data;
         try {
-          const response = await fetch(url, { signal: AbortSignal.timeout(10000) });
-          const body = await response.text();
-          let data;
-          try { data = JSON.parse(body); }
-          catch (_) {
-            lastProviderIssue = `HTTP ${response.status}: respuesta no JSON`;
-            if (response.status === 401 || response.status === 403 || response.status === 429) {
-              accountUnavailable = true;
-              break;
-            }
-            continue;
-          }
-
-          const providerError = String(data?.error || data?.message || data?.result?.message || '');
-          const normalizedError = providerError.toLowerCase();
-          const quotaError = response.status === 429 ||
-            data.error_code === 'QUOTA_LIMIT_REACHED' ||
-            data.status === 'quota_exceeded' ||
-            normalizedError.includes('quota') ||
-            normalizedError.includes('limit reached');
-          const authError = response.status === 401 || response.status === 403 ||
-            normalizedError.includes('auth failed') ||
-            normalizedError.includes('invalid api key') ||
-            normalizedError.includes('unauthorized') ||
-            normalizedError.includes('invalid user id');
-
-          if (quotaError || authError) {
-            lastProviderIssue = quotaError ? 'Cuota API agotada' : 'Credenciales API rechazadas';
-            quotaOrAuthFailures++;
-            accountUnavailable = true;
-            break;
-          }
-
-          if (!response.ok) {
-            lastProviderIssue = `HTTP ${response.status}: ${providerError || 'error del proveedor'}`;
-            continue;
-          }
-
-          const result = data?.result || data;
-          if (result?.valid === true && (result?.AccountName || result?.playerName)) {
-            playerName = cleanText(result.AccountName || result.playerName, 100);
-            matchedRegion = region;
-            break;
-          }
-
-          lastProviderIssue = providerError || (result?.valid === false
-            ? `UID no encontrado en región ${region.toUpperCase()}`
-            : `Respuesta sin nombre de jugador en región ${region.toUpperCase()}`);
-        } catch (err) {
-          lastProviderIssue = err.name === 'TimeoutError' ? 'Tiempo de espera agotado' : err.message;
-          console.warn(`[Free Fire] Falló consulta región ${region.toUpperCase()}:`, lastProviderIssue);
+          data = JSON.parse(body);
+        } catch (_) {
+          lastProviderIssue = `El proveedor respondió HTTP ${response.status} con contenido no JSON.`;
+          console.error('[Free Fire] Respuesta no JSON del proveedor:', { status: response.status, body: body.slice(0, 300) });
+          continue;
         }
+
+        const providerError = String(data?.error || data?.message || data?.result?.message || data?.result?.error || '');
+        const normalizedError = providerError.toLowerCase();
+        const quotaError = response.status === 429 ||
+          data.error_code === 'QUOTA_LIMIT_REACHED' ||
+          data.status === 'quota_exceeded' ||
+          normalizedError.includes('quota') ||
+          normalizedError.includes('limit reached');
+        const authError = response.status === 401 || response.status === 403 ||
+          normalizedError.includes('auth failed') ||
+          normalizedError.includes('invalid api key') ||
+          normalizedError.includes('unauthorized');
+
+        if (quotaError || authError) {
+          lastProviderIssue = quotaError ? 'La cuota de la credencial API está agotada.' : 'El proveedor rechazó las credenciales API.';
+          console.error('[Free Fire] Credencial no disponible:', lastProviderIssue);
+          continue;
+        }
+
+        if (!response.ok) {
+          lastProviderIssue = `Error HTTP ${response.status}: ${providerError || 'proveedor no disponible'}`;
+          console.error('[Free Fire] Error del proveedor:', lastProviderIssue);
+          continue;
+        }
+
+        // La API de HL Gaming puede envolver el resultado en "result" o devolverlo en raíz.
+        const candidates = [data?.result, data?.data, data].filter(Boolean);
+        let found = null;
+        for (const candidate of candidates) {
+          const valid = candidate.valid === true || candidate.valid === 1 || candidate.valid === 'true';
+          const name = candidate.AccountName || candidate.accountName || candidate.playerName || candidate.account_name;
+          if (valid && name) { found = cleanText(name, 100); break; }
+        }
+
+        if (found) {
+          await CacheModel.updateOne({ uid }, { $set: { uid, nombre: found } }, { upsert: true });
+          await VerificationLog.create({ ip, uid, success: true, playerName: found, error: '' });
+          console.info('[Free Fire] UID verificado correctamente en US.');
+          return { valid: true, AccountName: found, playerName: found, region: 'US', cached: false };
+        }
+
+        lastProviderIssue = providerError || String(data?.result?.status || data?.status || 'El proveedor no confirmó una cuenta válida en US.');
+        console.warn('[Free Fire] UID no confirmado por el proveedor:', {
+          status: response.status,
+          responseKeys: Object.keys(data || {}),
+          resultKeys: Object.keys(data?.result || {}),
+          providerMessage: providerError.slice(0, 180)
+        });
+      } catch (err) {
+        lastProviderIssue = err.name === 'TimeoutError' ? 'Tiempo de espera agotado al consultar HL Gaming.' : err.message;
+        console.error('[Free Fire] Error consultando HL Gaming:', lastProviderIssue);
       }
-
-      if (playerName) break;
-      if (accountUnavailable) continue;
     }
 
-    if (!playerName) {
-      const diagnostic = quotaOrAuthFailures === accounts.length
-        ? 'Todas las credenciales API fueron rechazadas o agotaron su cuota.'
-        : lastProviderIssue;
-      await VerificationLog.create({ ip, uid, success: false, playerName: 'No encontrado', error: diagnostic });
-      console.warn('[Free Fire] No se pudo verificar UID:', { uid, diagnostic });
-      return { valid: false, error: 'No se pudo verificar el UID. Comprueba que esté bien escrito o inténtalo de nuevo en unos segundos.' };
-    }
-
-    await CacheModel.updateOne({ uid }, { $setOnInsert: { uid, nombre: playerName } }, { upsert: true });
-    await VerificationLog.create({ ip, uid, success: true, playerName, error: '' });
-    console.info('[Free Fire] UID verificado:', { uid, region: matchedRegion });
-    return { valid: true, AccountName: playerName, playerName, region: matchedRegion.toUpperCase(), cached: false };
+    await VerificationLog.create({ ip, uid, success: false, playerName: 'No encontrado', error: lastProviderIssue });
+    console.error('[Free Fire] Verificación fallida:', lastProviderIssue);
+    return { valid: false, error: 'No se pudo verificar el UID en el servidor US. Inténtalo de nuevo o contacta con soporte.' };
   } catch (err) {
     try { await VerificationLog.create({ ip, uid, success: false, playerName: 'Error de servidor', error: err.message }); } catch (_) {}
     console.error('[Free Fire] Error de verificación:', err.message);
