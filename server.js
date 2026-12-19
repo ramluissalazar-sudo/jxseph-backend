@@ -580,7 +580,7 @@ async function processUidVerification(rawUid, ip) {
       url.searchParams.set('useruid', account.useruid);
       url.searchParams.set('api', account.apiKey);
       url.searchParams.set('uid', uid);
-      url.searchParams.set('region', 'SAC');
+      url.searchParams.set('region', 'US');
       try {
         const response = await fetch(url, { signal: AbortSignal.timeout(12000) });
         const body = await response.text();
