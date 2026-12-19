@@ -140,6 +140,8 @@ const userAuthSchema = new mongoose.Schema({
   totalCompras: { type: Number, default: 0 },
   points: { type: Number, default: 0, min: 0 },
   favoriteProductIds: { type: [String], default: [] },
+  tokenVersion: { type: Number, default: 0 },
+  preferences: { pushOrderUpdates: { type: Boolean, default: true } },
   createdAt: { type: Date, default: Date.now }
 }, { minimize: false });
 const UserAuth = mongoose.models.UserAuth || mongoose.model('UserAuth', userAuthSchema);
@@ -428,7 +430,7 @@ const bearerToken = req => {
   return header.startsWith('Bearer ') ? header.slice(7).trim() : '';
 };
 function signToken(user) {
-  return jwt.sign({ sub: String(user._id), email: user.email, role: user.role || 'user' }, JWT_SECRET, { expiresIn: JWT_EXPIRES_IN, issuer: 'strix-store' });
+  return jwt.sign({ sub: String(user._id), email: user.email, role: user.role || 'user', ver: Number(user.tokenVersion || 0) }, JWT_SECRET, { expiresIn: JWT_EXPIRES_IN, issuer: 'strix-store' });
 }
 async function optionalAuth(req, res, next) {
   const token = bearerToken(req);
@@ -436,7 +438,7 @@ async function optionalAuth(req, res, next) {
   try {
     const payload = jwt.verify(token, JWT_SECRET, { issuer: 'strix-store' });
     const user = await UserAuth.findById(payload.sub);
-    if (user && user.active) req.user = user;
+    if (user && user.active && Number(payload.ver || 0) === Number(user.tokenVersion || 0)) req.user = user;
   } catch (_) { /* La ruta pública puede continuar sin sesión; las protegidas la rechazarán. */ }
   next();
 }
@@ -446,7 +448,7 @@ async function requireAuth(req, res, next) {
   try {
     const payload = jwt.verify(token, JWT_SECRET, { issuer: 'strix-store' });
     const user = await UserAuth.findById(payload.sub);
-    if (!user || !user.active) return res.status(401).json({ success: false, error: 'Sesión inválida o usuario deshabilitado.' });
+    if (!user || !user.active || Number(payload.ver || 0) !== Number(user.tokenVersion || 0)) return res.status(401).json({ success: false, error: 'Sesión inválida, revocada o usuario deshabilitado.' });
     req.user = user;
     next();
   } catch (_) {
@@ -482,6 +484,10 @@ async function createOrderPushToken(order) {
 async function sendCustomerOrderPush(order) {
   if (!PUSH_READY || !order?.orderId) return;
   try {
+    if (order.userId) {
+      const owner = await UserAuth.findById(order.userId).select('preferences').lean();
+      if (owner?.preferences?.pushOrderUpdates === false) return;
+    }
     const subs = await PushSubscription.find({ audience: 'customer', orderIds: order.orderId }).lean();
     const id = String(order.productId || '').toLowerCase(), category = String(order.category || '').toLowerCase();
     let title = '¡Tu pedido está completado!', body = 'Tu pedido ' + order.orderId + ' fue completado con éxito.';
@@ -530,7 +536,7 @@ function makeOrderId() {
   return `SX-${crypto.randomBytes(4).readUInt32BE(0).toString(36).toUpperCase().padStart(5, '0').slice(-5)}`;
 }
 function publicUser(user) {
-  return { id: String(user._id), nombre: user.nombre, email: user.email, telefono: user.telefono || '', foto: user.foto || '', role: user.role, totalCompras: user.totalCompras || 0, points: user.points || 0, createdAt: user.createdAt };
+  return { id: String(user._id), nombre: user.nombre, email: user.email, telefono: user.telefono || '', foto: user.foto || '', role: user.role, totalCompras: user.totalCompras || 0, points: user.points || 0, preferences: { pushOrderUpdates: user.preferences?.pushOrderUpdates !== false }, createdAt: user.createdAt };
 }
 
 // -----------------------------------------------------------------------------
@@ -752,7 +758,7 @@ app.post('/api/auth/reset-password', authLimiter, async (req, res) => {
   const reset = await PasswordReset.findOne({ tokenHash: hashSecret(token), usedAt: null, expiresAt: { $gt: new Date() } });
   if (!reset) return res.status(400).json({ success: false, message: 'El enlace ha caducado o ya fue utilizado.' });
   const passwordHash = await bcrypt.hash(password, 12);
-  await UserAuth.updateOne({ _id: reset.userId }, { $set: { passwordHash }, $unset: { password: 1 } });
+  await UserAuth.updateOne({ _id: reset.userId }, { $set: { passwordHash }, $unset: { password: 1 }, $inc: { tokenVersion: 1 } });
   reset.usedAt = new Date(); await reset.save();
   res.json({ success: true, message: 'Contraseña actualizada. Ya puedes iniciar sesión.' });
 });
@@ -930,6 +936,30 @@ app.post('/api/auth/google/access-token', authLimiter, async (req, res) => {
   }
 });
 
+app.post('/api/auth/change-password', requireAuth, authLimiter, async (req, res) => {
+  const currentPassword = String(req.body?.currentPassword || '');
+  const newPassword = String(req.body?.newPassword || '');
+  if (newPassword.length < 8 || newPassword.length > 100) return res.status(400).json({ success: false, error: 'La nueva contraseña debe tener entre 8 y 100 caracteres.' });
+  const user = await UserAuth.findById(req.user._id).select('+password +passwordHash');
+  if (!user) return res.status(401).json({ success: false, error: 'La cuenta ya no está disponible.' });
+  if (!user.passwordHash && !user.password) return res.status(400).json({ success: false, error: 'Esta cuenta usa Google y todavía no tiene una contraseña. Utiliza “Olvidé mi contraseña” para crear una.' });
+  const valid = user.passwordHash ? await bcrypt.compare(currentPassword, user.passwordHash) : user.password === currentPassword;
+  if (!valid) return res.status(400).json({ success: false, error: 'La contraseña actual no es correcta.' });
+  user.passwordHash = await bcrypt.hash(newPassword, 12);
+  user.password = undefined;
+  user.tokenVersion = Number(user.tokenVersion || 0) + 1;
+  await user.save();
+  return res.json({ success: true, message: 'Contraseña actualizada. Las demás sesiones se cerraron.', token: signToken(user), user: publicUser(user) });
+});
+app.post('/api/auth/revoke-sessions', requireAuth, async (req, res) => {
+  await UserAuth.updateOne({ _id: req.user._id }, { $inc: { tokenVersion: 1 } });
+  return res.json({ success: true, message: 'Todas las sesiones han sido cerradas.' });
+});
+app.put('/api/auth/preferences', requireAuth, async (req, res) => {
+  if (typeof req.body?.pushOrderUpdates !== 'boolean') return res.status(400).json({ success: false, error: 'Preferencias no válidas.' });
+  const user = await UserAuth.findByIdAndUpdate(req.user._id, { $set: { 'preferences.pushOrderUpdates': req.body.pushOrderUpdates } }, { new: true, runValidators: true });
+  return res.json({ success: true, user: publicUser(user) });
+});
 app.get('/api/auth/usuario', requireAuth, async (req, res) => res.json({ success: true, user: publicUser(req.user) }));
 app.get('/api/auth/me', requireAuth, async (req, res) => res.json({ success: true, user: publicUser(req.user) }));
 app.get('/api/mi-cuenta/pedidos', requireAuth, async (req, res) => {
