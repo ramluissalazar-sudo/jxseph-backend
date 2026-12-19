@@ -560,7 +560,7 @@ function loadFreeFireAccounts() {
 }
 async function processUidVerification(rawUid, ip) {
   const uid = cleanText(rawUid, 24);
-  if (!/^\\d{6,20}$/.test(uid)) {
+  if (!/^\d{6,20}$/.test(uid)) {
     await VerificationLog.create({ ip, uid, success: false, playerName: '', error: 'UID con formato no válido.' });
     return { valid: false, error: 'Introduce un UID numérico válido.' };
   }
