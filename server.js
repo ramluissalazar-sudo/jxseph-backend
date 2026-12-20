@@ -295,6 +295,7 @@ const productSchema = new mongoose.Schema({
     name: String,
     description: String,
     priceBs: { type: Number, min: 0 },
+    pointsPerPurchase: { type: Number, default: 1, min: 0, validate: Number.isInteger },
     active: { type: Boolean, default: true }
   }],
   updatedAt: { type: Date, default: Date.now },
@@ -1445,12 +1446,14 @@ app.put('/api/admin/pedidos/:id', ...adminOnly, async (req, res) => {
         const email = cleanEmail(order.identifier || order.email);
         if (!order.isTest && email) await UserAuth.updateOne({ email }, { $inc: { totalCompras: 1 } }, { session });
         if (!order.isTest && !order.pointsAwarded && order.amountBs > 0 && email) {
-          // La recompensa se configura por producto desde el catálogo administrativo.
-          // Los productos sin configuración conservan 1 punto por compra; 0 desactiva la recompensa.
-          const configuredPoints = product && product.pointsPerPurchase !== undefined && product.pointsPerPurchase !== null
-            ? Number(product.pointsPerPurchase)
-            : 1;
-          const points = Number.isFinite(configuredPoints) ? Math.max(0, Math.floor(configuredPoints)) : 1;
+          // La recompensa se configura individualmente en cada paquete del catálogo.
+          const rewardProduct = await Product.findOne({ productId: order.productId }).session(session);
+          const rewardPackage = rewardProduct?.packages?.find(p =>
+            (order.packageId && p.packageId === order.packageId) ||
+            (!order.packageId && p.name === order.packageType)
+          );
+          const configuredPoints = rewardPackage?.pointsPerPurchase ?? 1;
+          const points = Number.isFinite(Number(configuredPoints)) ? Math.max(0, Math.floor(Number(configuredPoints))) : 1;
           const user = await UserAuth.findOne({ email }).session(session);
           if (user && points > 0) {
             user.points = Math.max(0, Number(user.points || 0)) + points;
