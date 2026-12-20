@@ -1445,9 +1445,9 @@ app.put('/api/admin/pedidos/:id', ...adminOnly, async (req, res) => {
         const email = cleanEmail(order.identifier || order.email);
         if (!order.isTest && email) await UserAuth.updateOne({ email }, { $inc: { totalCompras: 1 } }, { session });
         if (!order.isTest && !order.pointsAwarded && order.amountBs > 0 && email) {
-          const product = order.productId ? await Product.findOne({ productId: order.productId }).session(session).lean() : null;
-          const rate = product && product.pointsPer100Bs !== null && product.pointsPer100Bs !== undefined ? product.pointsPer100Bs : DEFAULT_POINTS_PER_100_BS;
-          const points = Math.max(0, Math.floor((Number(order.amountBs) / 100) * Number(rate || 0)));
+          // Regla STRIX: cada pedido completado otorga exactamente 1 STRIX Point,
+          // independientemente del precio o del importe en Bs.
+          const points = 1;
           const user = await UserAuth.findOne({ email }).session(session);
           if (user && points > 0) {
             user.points = Math.max(0, Number(user.points || 0)) + points;
