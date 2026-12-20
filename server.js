@@ -980,8 +980,8 @@ app.get('/api/mi-cuenta/pedidos', requireAuth, async (req, res) => {
   const normalizeImagePath = value => {
     const path = String(value || '').trim();
     if (!path) return '';
-    if (/^(https?:)?\\/\\//i.test(path) || path.startsWith('/')) return path;
-    return '/' + path.replace(/^\\.\\//, '');
+    if (path.startsWith('http://') || path.startsWith('https://') || path.startsWith('//') || path.startsWith('/')) return path;
+    return '/' + (path.startsWith('./') ? path.slice(2) : path);
   };
   const productImages = new Map();
   products.forEach(product => {
