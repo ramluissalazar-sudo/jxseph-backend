@@ -969,8 +969,17 @@ app.get('/api/mi-cuenta/pedidos', requireAuth, async (req, res) => {
     $or: [{ userId: req.user._id }, { email: req.user.email }]
   }).sort({ createdAt: -1 }).limit(200)
     .select('orderId productId productName category packageType amountBs status createdAt paymentVerified paymentVerificationStatus').lean();
+  const productIds = [...new Set(orders.map(order => order.productId).filter(Boolean))];
+  const products = productIds.length
+    ? await Product.find({ productId: { $in: productIds } }).select('productId image coverImage').lean()
+    : [];
+  const productImages = new Map(products.map(product => [product.productId, product.image || product.coverImage || '']));
+  const ordersWithImages = orders.map(order => ({
+    ...order,
+    productImage: productImages.get(order.productId) || ''
+  }));
   res.set('Cache-Control', 'no-store, max-age=0');
-  res.json({ success: true, orders });
+  res.json({ success: true, orders: ordersWithImages });
 });
 app.put('/api/auth/usuario', requireAuth, async (req, res) => {
   const updates = {};
