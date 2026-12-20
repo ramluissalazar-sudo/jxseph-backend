@@ -970,14 +970,36 @@ app.get('/api/mi-cuenta/pedidos', requireAuth, async (req, res) => {
   }).sort({ createdAt: -1 }).limit(200)
     .select('orderId productId productName category packageType amountBs status createdAt paymentVerified paymentVerificationStatus').lean();
   const productIds = [...new Set(orders.map(order => order.productId).filter(Boolean))];
-  const products = productIds.length
-    ? await Product.find({ productId: { $in: productIds } }).select('productId image coverImage').lean()
+  const productNames = [...new Set(orders.map(order => order.productName).filter(Boolean))];
+  const products = productIds.length || productNames.length
+    ? await Product.find({ $or: [
+        ...(productIds.length ? [{ productId: { $in: productIds } }] : []),
+        ...(productNames.length ? [{ name: { $in: productNames } }] : [])
+      ] }).select('productId name image coverImage').lean()
     : [];
-  const productImages = new Map(products.map(product => [product.productId, product.image || product.coverImage || '']));
-  const ordersWithImages = orders.map(order => ({
-    ...order,
-    productImage: productImages.get(order.productId) || ''
-  }));
+  const normalizeImagePath = value => {
+    const path = String(value || '').trim();
+    if (!path) return '';
+    if (/^(https?:)?\\/\\//i.test(path) || path.startsWith('/')) return path;
+    return '/' + path.replace(/^\\.\\//, '');
+  };
+  const productImages = new Map();
+  products.forEach(product => {
+    const image = normalizeImagePath(product.image || product.coverImage);
+    if (image) {
+      productImages.set(String(product.productId || '').toLowerCase(), image);
+      productImages.set(String(product.name || '').trim().toLowerCase(), image);
+    }
+  });
+  const ordersWithImages = orders.map(order => {
+    const productId = String(order.productId || '').trim().toLowerCase();
+    const productName = String(order.productName || '').trim().toLowerCase();
+    let productImage = productImages.get(productId) || productImages.get(productName) || '';
+    if (!productImage && (productId.includes('free-fire') || productId.includes('freefire') || productName.includes('free fire'))) {
+      productImage = '/images/games/free-fire.webp';
+    }
+    return { ...order, productImage };
+  });
   res.set('Cache-Control', 'no-store, max-age=0');
   res.json({ success: true, orders: ordersWithImages });
 });
