@@ -284,7 +284,7 @@ const productSchema = new mongoose.Schema({
   active: { type: Boolean, default: true },
   maintenance: { type: Boolean, default: false },
   maintenanceMessage: { type: String, default: 'Estamos realizando tareas de mantenimiento. Volveremos pronto.', maxlength: 500 },
-  pointsPer100Bs: { type: Number, default: null, min: 0 },
+  pointsPerPurchase: { type: Number, default: 1, min: 0, validate: Number.isInteger },
   showStock: { type: Boolean, default: true },
   soldOut: { type: Boolean, default: false },
   packages: [{
@@ -1445,9 +1445,12 @@ app.put('/api/admin/pedidos/:id', ...adminOnly, async (req, res) => {
         const email = cleanEmail(order.identifier || order.email);
         if (!order.isTest && email) await UserAuth.updateOne({ email }, { $inc: { totalCompras: 1 } }, { session });
         if (!order.isTest && !order.pointsAwarded && order.amountBs > 0 && email) {
-          // Regla STRIX: cada pedido completado otorga exactamente 1 STRIX Point,
-          // independientemente del precio o del importe en Bs.
-          const points = 1;
+          // La recompensa se configura por producto desde el catálogo administrativo.
+          // Los productos sin configuración conservan 1 punto por compra; 0 desactiva la recompensa.
+          const configuredPoints = product && product.pointsPerPurchase !== undefined && product.pointsPerPurchase !== null
+            ? Number(product.pointsPerPurchase)
+            : 1;
+          const points = Number.isFinite(configuredPoints) ? Math.max(0, Math.floor(configuredPoints)) : 1;
           const user = await UserAuth.findOne({ email }).session(session);
           if (user && points > 0) {
             user.points = Math.max(0, Number(user.points || 0)) + points;
@@ -1726,7 +1729,7 @@ app.post('/api/admin/catalogo', ...adminOnly, async (req, res) => {
   res.status(201).json({ success: true, product });
 });
 app.put('/api/admin/catalogo/:productId', ...adminOnly, async (req, res) => {
-  const allowed = ['name', 'description', 'category', 'image', 'coverImage', 'rating', 'sales', 'popular', 'active', 'maintenance', 'maintenanceMessage', 'pointsPer100Bs', 'packages', 'soldOut', 'showStock'];
+  const allowed = ['name', 'description', 'category', 'image', 'coverImage', 'rating', 'sales', 'popular', 'active', 'maintenance', 'maintenanceMessage', 'pointsPerPurchase', 'packages', 'soldOut', 'showStock'];
   const updates = {};
   for (const key of allowed) if (req.body?.[key] !== undefined) updates[key] = req.body[key];
   updates.updatedAt = new Date();
