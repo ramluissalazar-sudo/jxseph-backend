@@ -339,6 +339,11 @@ const DEFAULT_PLAYSTATION_PACKAGES = [
   { packageId: 'ps-100', name: 'PSN Card 100$', description: 'Saldo PlayStation de 100 USD', priceBs: 114515.40, active: true, stock: -1 }
 ];
 
+const DEFAULT_DISCORD_PACKAGES = {
+  'discord-nitro': [{ packageId: 'discord-nitro', name: 'Discord Nitro', description: 'Producto digital Discord Nitro', priceBs: 12300, image: 'images/packages/discord/Discord-nitro.webp', pointsPerPurchase: 1, active: true, stock: -1 }],
+  'discord-basic': [{ packageId: 'discord-basic', name: 'Discord Basic', description: 'Producto digital Discord Basic', priceBs: 5300, image: 'images/packages/discord/Discord-nitro-basic.webp', pointsPerPurchase: 1, active: true, stock: -1 }]
+};
+
 const pointsLedgerSchema = new mongoose.Schema({
   userId: { type: mongoose.Schema.Types.ObjectId, ref: 'UserAuth', required: true, index: true },
   email: { type: String, lowercase: true, trim: true },
@@ -1214,7 +1219,7 @@ app.post('/api/verificar-pago', paymentVerifyLimiter, optionalAuth, upload.singl
     if (!fields.email || !validEmail(fields.email)) return res.status(400).json({ ok: false, success: false, mensaje: 'Debes indicar un correo válido.' });
     if (!fields.productId && !fields.productName) return res.status(400).json({ ok: false, success: false, mensaje: 'Falta identificar el producto.' });
     if (!fields.packageType) return res.status(400).json({ ok: false, success: false, mensaje: 'Falta seleccionar el paquete.' });
-    if (req.user && fields.email !== req.user.email && fields.productId !== 'clash-of-clans') return res.status(403).json({ ok: false, success: false, mensaje: 'El correo debe coincidir con tu sesión.' });
+    if (req.user && fields.email !== req.user.email && !['clash-of-clans','discord-nitro','discord-basic'].includes(fields.productId)) return res.status(403).json({ ok: false, success: false, mensaje: 'El correo debe coincidir con tu sesión.' });
 
     fields.paymentVerified = true;
     fields.paymentVerificationStatus = 'verified';
@@ -1266,7 +1271,7 @@ app.post('/api/pedidos/revision-manual', manualReviewLimiter, optionalAuth, uplo
     if (!(fields.amountBs > 0)) return res.status(400).json({ success: false, error: 'El monto del pedido no es válido.' });
     if (!fields.receiptImage) return res.status(400).json({ success: false, error: 'Adjunta el comprobante para que el equipo pueda revisar el pago.' });
     if (!/^\d{6}$/.test(fields.reference)) return res.status(400).json({ success: false, error: 'La referencia debe contener seis dígitos.' });
-    if (req.user && fields.email !== req.user.email && fields.productId !== 'clash-of-clans') return res.status(403).json({ success: false, error: 'El correo debe coincidir con tu sesión.' });
+    if (req.user && fields.email !== req.user.email && !['clash-of-clans','discord-nitro','discord-basic'].includes(fields.productId)) return res.status(403).json({ success: false, error: 'El correo debe coincidir con tu sesión.' });
     const productStatus = fields.productId ? await Product.findOne({ productId: fields.productId }).select('maintenance maintenanceMessage').lean() : null;
     if (productStatus?.maintenance) return res.status(423).json({ success: false, maintenance: true, error: productStatus.maintenanceMessage || 'Este juego está temporalmente en mantenimiento.' });
     const verifiedReference = await PaymentReference.findOne({ reference: fields.reference }).lean();
@@ -1337,6 +1342,7 @@ async function sendManualReviewEmail(order) {
   const isXbox = productId === 'xbox';
   const isNintendo = productId === 'nintendo';
   const isEneba = productId === 'eneba';
+  const isDiscord = productId === 'discord-nitro' || productId === 'discord-basic';
   const isClashOfClans = productId === 'clash-of-clans' || productId === 'clashofclans';
   const rows = [
     ...(isClashOfClans ? [
@@ -1345,7 +1351,7 @@ async function sendManualReviewEmail(order) {
       ['Cantidad', order.quantity || 1],
       ['Correo del Supercell ID', order.email],
       ['Teléfono de contacto', order.phone]
-    ] : (isPlayStation || isSteam || isXbox || isNintendo || isEneba) ? [
+    ] : (isPlayStation || isSteam || isXbox || isNintendo || isEneba || isDiscord) ? [
       ['Producto', order.productName || (isSteam ? 'Steam Gift Cards' : isXbox ? 'Xbox Gift Cards' : isNintendo ? 'Nintendo Gift Cards' : isEneba ? 'Eneba Gift Cards' : 'PlayStation Gift Cards')],
       [isSteam ? 'Saldo Steam / denominación' : isXbox ? 'Saldo Xbox / denominación' : isNintendo ? 'Saldo Nintendo / denominación' : isEneba ? 'Saldo Eneba / denominación' : 'Gift Card / denominación', order.packageType],
       ['Cantidad', order.quantity || 1]
@@ -1360,7 +1366,7 @@ async function sendManualReviewEmail(order) {
     ...(!isClashOfClans ? [['Correo', order.email]] : []),
     ['Monto', 'Bs ' + Number(order.amountBs || 0).toFixed(2)],
     ['Referencia', order.reference]
-  ].map(([label,value]) => isPlayStation || isClashOfClans || isSteam || isXbox || isNintendo || isEneba
+  ].map(([label,value]) => isPlayStation || isClashOfClans || isSteam || isXbox || isNintendo || isEneba || isDiscord
     ? '<tr><td colspan="2" style="padding:12px 14px;border-bottom:1px solid #293029;background:#151b15;width:100%;box-sizing:border-box"><div style="font-size:11px;letter-spacing:.7px;text-transform:uppercase;color:#9ca895;margin-bottom:5px">'+label+'</div><div style="font-size:14px;line-height:1.5;color:#fff;font-weight:bold;text-align:left;overflow-wrap:anywhere;word-break:break-word;white-space:normal;max-width:100%">'+e(value)+'</div></td></tr>'
     : '<tr><td style="padding:9px 0;color:#b8c0b4">'+label+'</td><td style="padding:9px 0;text-align:right;color:#fff;font-weight:bold">'+e(value)+'</td></tr>').join('');
   const emailTitle = isClashOfClans ? 'Tu pedido de Clash of Clans está en revisión' : isPlayStation ? 'Tu Gift Card PlayStation está en revisión'  : isSteam ? 'Tu saldo Steam está en revisión' : isXbox ? 'Tu Gift Card Xbox está en revisión' : isNintendo ? 'Tu Gift Card Nintendo está en revisión' : isEneba ? 'Tu Gift Card Eneba está en revisión' : 'Tu pedido está en revisión';
@@ -1395,9 +1401,10 @@ async function sendManualReviewEmail(order) {
   const xboxHeader = isXbox ? '<div style="text-align:center;margin:4px 0 18px"><img src="https://strixstore.com/images/giftcards/xbox.png" alt="Xbox" width="92" height="92" style="display:block;width:92px;height:92px;max-width:100%;object-fit:contain;margin:0 auto 10px"><div style="font-size:12px;letter-spacing:1.5px;color:#c6ff00;font-weight:bold">XBOX GIFT CARDS</div></div>' : '';
   const nintendoHeader = isNintendo ? '<div style="text-align:center;margin:4px 0 18px"><img src="https://strixstore.com/images/giftcards/nintendo.png" alt="Nintendo" width="92" height="92" style="display:block;width:92px;height:92px;max-width:100%;object-fit:contain;margin:0 auto 10px"><div style="font-size:12px;letter-spacing:1.5px;color:#c6ff00;font-weight:bold">NINTENDO GIFT CARDS</div></div>' : '';
   const enebaHeader = isEneba ? '<div style="text-align:center;margin:4px 0 18px"><img src="https://strixstore.com/images/giftcards/eneba.png" alt="Eneba" width="92" height="92" style="display:block;width:92px;height:92px;max-width:100%;object-fit:contain;margin:0 auto 10px"><div style="font-size:12px;letter-spacing:1.5px;color:#c6ff00;font-weight:bold">ENEBA GIFT CARDS</div></div>' : '';
+  const discordHeader = isDiscord ? '<div style="text-align:center;margin:4px 0 18px"><div style="font-size:42px;color:#c6ff00;line-height:1"><i class=\"fa-brands fa-discord\"></i></div><div style=\"margin-top:8px;font-size:12px;letter-spacing:1.5px;color:#c6ff00;font-weight:bold\">DISCORD DIGITAL</div></div>' : '';
   const clashHeader = isClashOfClans ? '<div style="text-align:center;margin:4px 0 18px"><img src="https://strixstore.com/images/games/clash-of-clans.png" alt="Clash of Clans" width="92" height="92" style="display:block;width:92px;height:92px;max-width:100%;object-fit:contain;margin:0 auto 10px"><div style="font-size:12px;letter-spacing:1.5px;color:#c6ff00;font-weight:bold">CLASH OF CLANS</div></div>' : '';
   const detailsTable = '<table role="presentation" cellpadding="0" cellspacing="0" style="table-layout:fixed;width:100%;max-width:100%;border-collapse:separate;border-spacing:0;border:1px solid #293029;border-radius:12px;overflow:hidden;box-sizing:border-box">'+rows+'</table>';
-  const html = brandedEmail(emailTitle, clashHeader+playStationHeader+steamHeader+xboxHeader+nintendoHeader+enebaHeader+'<p style="color:#b8c0b4;line-height:1.7;margin:0 0 20px;overflow-wrap:anywhere">'+emailIntro+'</p>'+detailsTable+'<p style="color:#b8c0b4;line-height:1.6;margin-top:20px">Gracias por confiar en STRIX STORE.</p><p style="text-align:center;margin:22px 0 0"><a style="color:#c6ff00;text-decoration:none" href="https://strixstore.com">strixstore.com</a></p>', {centerLogo:isPlayStation||isClashOfClans||isSteam||isXbox||isNintendo,playstationIcon:isPlayStation});
+  const html = brandedEmail(emailTitle, clashHeader+playStationHeader+steamHeader+xboxHeader+nintendoHeader+enebaHeader+discordHeader+'<p style="color:#b8c0b4;line-height:1.7;margin:0 0 20px;overflow-wrap:anywhere">'+emailIntro+'</p>'+detailsTable+'<p style="color:#b8c0b4;line-height:1.6;margin-top:20px">Gracias por confiar en STRIX STORE.</p><p style="text-align:center;margin:22px 0 0"><a style="color:#c6ff00;text-decoration:none" href="https://strixstore.com">strixstore.com</a></p>', {centerLogo:isPlayStation||isClashOfClans||isSteam||isXbox||isNintendo,playstationIcon:isPlayStation});
   try {
     await sendTransactionalEmail({to:order.email,subject:emailSubject,html});
     await Order.updateOne({ _id: order._id }, { $set: { 'reviewEmailDelivery.status': 'sent', 'reviewEmailDelivery.sentAt': new Date(), 'reviewEmailDelivery.lastError': '' } });
@@ -2123,6 +2130,7 @@ const DEFAULT_CATALOG=[
   ['steam','Steam','giftcards','images/giftcards/steam.png','','0 vendidos',false],
   ['eneba','Eneba','giftcards','images/giftcards/eneba.png','','0 vendidos',false],
   ['discord-nitro','Discord Nitro','giftcards','images/giftcards/discord-nitro.webp','','0 vendidos',false],
+  ['discord-basic','Discord Basic','giftcards','images/packages/discord/Discord-nitro-basic.webp','','0 vendidos',false],
   ['spotify','Spotify','subscriptions','images/subscriptions/spotify.png','','0 vendidos',false],
   ['canva','Canva','subscriptions','images/subscriptions/canva.webp','','0 vendidos',false],
   ['duolingo','Duolingo','subscriptions','images/subscriptions/duolingo.webp','','0 vendidos',false],
@@ -2150,6 +2158,13 @@ async function initializeDatabase() {
   );
   // Inicializa las Gift Cards de PlayStation solo si aún no tienen paquetes.
   // Si ya editaste precios o paquetes desde el panel, se conservan tal cual.
+  // Discord Nitro y Basic: agrega precios iniciales solo si aún no hay paquetes configurados.
+  for (const [productId, packages] of Object.entries(DEFAULT_DISCORD_PACKAGES)) {
+    await Product.updateOne(
+      { productId, $or: [{ packages: { $exists: false } }, { packages: { $size: 0 } }] },
+      { $set: { packages, updatedAt: new Date() } }
+    );
+  }
   await Product.updateOne(
     { productId: 'playstation', $or: [{ packages: { $exists: false } }, { packages: { $size: 0 } }] },
     { $set: { packages: DEFAULT_PLAYSTATION_PACKAGES, updatedAt: new Date() } }
