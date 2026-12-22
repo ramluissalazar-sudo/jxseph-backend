@@ -1785,7 +1785,24 @@ app.get('/api/admin/visitors',...adminOnly,async(req,res)=>{
   res.json({success:true,count:visitors.length,visitors});
 });
 app.get('/api/admin/catalogo', ...adminOnly, async (req, res) => {
-  const products = await Product.find().sort({ name: 1 }).lean();
+  const allProducts = await Product.find().lean();
+  const discordOptions = allProducts.filter(product => ['discord-nitro', 'discord-basic'].includes(product.productId));
+  const products = allProducts.filter(product => !['discord-nitro', 'discord-basic'].includes(product.productId));
+  if (discordOptions.length) {
+    const primary = discordOptions.find(product => product.productId === 'discord-nitro') || discordOptions[0];
+    products.push({
+      ...primary,
+      productId: 'discord',
+      name: 'Discord',
+      category: 'giftcards',
+      image: primary.image || 'images/giftcards/discord-nitro.webp',
+      active: discordOptions.some(product => product.active !== false),
+      maintenance: discordOptions.every(product => product.maintenance === true),
+      discordOptions
+    });
+  }
+  products.sort((a, b) => String(a.name || '').localeCompare(String(b.name || '')));
+  res.set('Cache-Control', 'no-store');
   res.json({ success: true, products });
 });
 app.post('/api/admin/catalogo', ...adminOnly, async (req, res) => {
@@ -1796,11 +1813,38 @@ app.post('/api/admin/catalogo', ...adminOnly, async (req, res) => {
   res.status(201).json({ success: true, product });
 });
 app.put('/api/admin/catalogo/:productId', ...adminOnly, async (req, res) => {
+  const requestedId = cleanText(req.params.productId, 100);
+  if (requestedId === 'discord') {
+    const allowedCommon = ['name', 'description', 'category', 'image', 'coverImage', 'rating', 'sales', 'popular'];
+    const commonUpdates = {};
+    for (const key of allowedCommon) if (req.body?.[key] !== undefined) commonUpdates[key] = req.body[key];
+    commonUpdates.updatedAt = new Date();
+    const options = Array.isArray(req.body?.discordOptions) ? req.body.discordOptions : [];
+    const optionIds = new Set(options.map(option => String(option?.productId || '')));
+    if (!optionIds.has('discord-nitro') || !optionIds.has('discord-basic')) {
+      return res.status(400).json({ success: false, error: 'Debes enviar la configuración de Discord Nitro y Discord Basic.' });
+    }
+    const primary = await Product.findOneAndUpdate({ productId: 'discord-nitro' }, { $set: commonUpdates }, { new: true, runValidators: true });
+    if (!primary) return res.status(404).json({ success: false, error: 'No se encontró la configuración principal de Discord.' });
+    const updatedOptions = [];
+    for (const option of options) {
+      const productId = String(option.productId);
+      if (!['discord-nitro', 'discord-basic'].includes(productId)) continue;
+      const optionUpdates = { updatedAt: new Date() };
+      for (const key of ['active', 'maintenance', 'packages']) {
+        if (option[key] !== undefined) optionUpdates[key] = option[key];
+      }
+      const updated = await Product.findOneAndUpdate({ productId }, { $set: optionUpdates }, { new: true, runValidators: true });
+      if (!updated) return res.status(404).json({ success: false, error: 'No se encontró la opción ' + productId + '.' });
+      updatedOptions.push(updated);
+    }
+    return res.json({ success: true, product: { ...primary.toObject(), productId: 'discord', name: 'Discord', discordOptions: updatedOptions } });
+  }
   const allowed = ['name', 'description', 'category', 'image', 'coverImage', 'rating', 'sales', 'popular', 'active', 'maintenance', 'maintenanceMessage', 'pointsPerPurchase', 'packages', 'soldOut', 'showStock'];
   const updates = {};
   for (const key of allowed) if (req.body?.[key] !== undefined) updates[key] = req.body[key];
   updates.updatedAt = new Date();
-  const product = await Product.findOneAndUpdate({ productId: cleanText(req.params.productId, 100) }, { $set: updates }, { new: true, runValidators: true });
+  const product = await Product.findOneAndUpdate({ productId: requestedId }, { $set: updates }, { new: true, runValidators: true });
   if (!product) return res.status(404).json({ success: false, error: 'Producto no encontrado.' });
   res.json({ success: true, product });
 });
