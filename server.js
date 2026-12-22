@@ -1789,16 +1789,32 @@ app.get('/api/admin/catalogo', ...adminOnly, async (req, res) => {
   const discordOptions = allProducts.filter(product => ['discord-nitro', 'discord-basic'].includes(product.productId));
   const products = allProducts.filter(product => !['discord-nitro', 'discord-basic'].includes(product.productId));
   if (discordOptions.length) {
-    const primary = discordOptions.find(product => product.productId === 'discord-nitro') || discordOptions[0];
+    const nitro = discordOptions.find(product => product.productId === 'discord-nitro');
+    const basic = discordOptions.find(product => product.productId === 'discord-basic');
+    const parent = nitro || basic;
+    const childPackages = [];
+    for (const item of [nitro, basic].filter(Boolean)) {
+      const saved = Array.isArray(item.packages) ? item.packages : [];
+      for (const pkg of saved) childPackages.push({
+        ...pkg,
+        packageId: item.productId,
+        name: item.productId === 'discord-nitro' ? 'Discord Nitro' : 'Discord Basic',
+        description: pkg.description || item.description || '',
+        active: pkg.active !== false && item.active !== false,
+        image: pkg.image || item.image
+      });
+    }
     products.push({
-      ...primary,
+      ...parent,
       productId: 'discord',
       name: 'Discord',
       category: 'giftcards',
-      image: primary.image || 'images/giftcards/discord-nitro.webp',
-      active: discordOptions.some(product => product.active !== false),
-      maintenance: discordOptions.every(product => product.maintenance === true),
-      discordOptions
+      image: 'images/giftcards/discord.svg',
+      active: discordOptions.some(item => item.active !== false),
+      maintenance: discordOptions.every(item => item.maintenance === true),
+      showStock: discordOptions.some(item => item.showStock === true),
+      soldOut: discordOptions.every(item => item.soldOut === true),
+      packages: childPackages
     });
   }
   products.sort((a, b) => String(a.name || '').localeCompare(String(b.name || '')));
@@ -1815,30 +1831,40 @@ app.post('/api/admin/catalogo', ...adminOnly, async (req, res) => {
 app.put('/api/admin/catalogo/:productId', ...adminOnly, async (req, res) => {
   const requestedId = cleanText(req.params.productId, 100);
   if (requestedId === 'discord') {
-    const allowedCommon = ['name', 'description', 'category', 'image', 'coverImage', 'rating', 'sales', 'popular'];
+    const allowedCommon = ['description', 'category', 'rating', 'sales', 'popular', 'showStock', 'soldOut'];
     const commonUpdates = {};
     for (const key of allowedCommon) if (req.body?.[key] !== undefined) commonUpdates[key] = req.body[key];
     commonUpdates.updatedAt = new Date();
-    const options = Array.isArray(req.body?.discordOptions) ? req.body.discordOptions : [];
-    const optionIds = new Set(options.map(option => String(option?.productId || '')));
-    if (!optionIds.has('discord-nitro') || !optionIds.has('discord-basic')) {
-      return res.status(400).json({ success: false, error: 'Debes enviar la configuración de Discord Nitro y Discord Basic.' });
+    const packages = Array.isArray(req.body?.packages) ? req.body.packages : [];
+    const required = ['discord-nitro', 'discord-basic'];
+    const ids = new Set(packages.map(pkg => String(pkg?.packageId || '')));
+    if (!required.every(id => ids.has(id))) {
+      return res.status(400).json({ success: false, error: 'La lista debe conservar Discord Nitro y Discord Basic.' });
     }
-    const primary = await Product.findOneAndUpdate({ productId: 'discord-nitro' }, { $set: commonUpdates }, { new: true, runValidators: true });
-    if (!primary) return res.status(404).json({ success: false, error: 'No se encontró la configuración principal de Discord.' });
-    const updatedOptions = [];
-    for (const option of options) {
-      const productId = String(option.productId);
-      if (!['discord-nitro', 'discord-basic'].includes(productId)) continue;
-      const optionUpdates = { updatedAt: new Date() };
-      for (const key of ['active', 'maintenance', 'packages']) {
-        if (option[key] !== undefined) optionUpdates[key] = option[key];
-      }
-      const updated = await Product.findOneAndUpdate({ productId }, { $set: optionUpdates }, { new: true, runValidators: true });
-      if (!updated) return res.status(404).json({ success: false, error: 'No se encontró la opción ' + productId + '.' });
-      updatedOptions.push(updated);
+    const updated = [];
+    for (const productId of required) {
+      const pkg = packages.find(item => String(item?.packageId) === productId);
+      const current = await Product.findOne({ productId }).lean();
+      if (!current) return res.status(404).json({ success: false, error: 'No se encontró ' + productId + '.' });
+      const previousPackage = (Array.isArray(current.packages) ? current.packages : [])[0] || {};
+      const packageData = {
+        ...pkg,
+        packageId: productId,
+        image: previousPackage.image || (productId === 'discord-nitro' ? 'images/packages/discord/Discord-nitro.webp' : 'images/packages/discord/Discord-nitro-basic.webp')
+      };
+      const changes = {
+        ...commonUpdates,
+        name: productId === 'discord-nitro' ? 'Discord Nitro' : 'Discord Basic',
+        image: current.image,
+        active: pkg.active !== false,
+        maintenance: req.body?.maintenance === true ? true : (current.maintenance === true && pkg.active === false),
+        packages: [packageData],
+        updatedAt: new Date()
+      };
+      const saved = await Product.findOneAndUpdate({ productId }, { $set: changes }, { new: true, runValidators: true });
+      updated.push(saved);
     }
-    return res.json({ success: true, product: { ...primary.toObject(), productId: 'discord', name: 'Discord', discordOptions: updatedOptions } });
+    return res.json({ success: true, product: { productId: 'discord', name: 'Discord', image: 'images/giftcards/discord.svg', packages, options: updated } });
   }
   const allowed = ['name', 'description', 'category', 'image', 'coverImage', 'rating', 'sales', 'popular', 'active', 'maintenance', 'maintenanceMessage', 'pointsPerPurchase', 'packages', 'soldOut', 'showStock'];
   const updates = {};
