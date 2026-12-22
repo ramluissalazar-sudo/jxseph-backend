@@ -1854,10 +1854,10 @@ app.put('/api/admin/catalogo/:productId', ...adminOnly, async (req, res) => {
       };
       const changes = {
         ...commonUpdates,
-        name: productId === 'discord-nitro' ? 'Discord Nitro' : 'Discord Basic',
+        name: cleanText(pkg.name, 160) || (productId === 'discord-nitro' ? 'Discord Nitro' : 'Discord Basic'),
         image: current.image,
-        active: pkg.active !== false,
-        maintenance: req.body?.maintenance === true ? true : (current.maintenance === true && pkg.active === false),
+        active: req.body?.active !== false && pkg.active !== false,
+        maintenance: req.body?.maintenance === true,
         packages: [packageData],
         updatedAt: new Date()
       };
