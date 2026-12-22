@@ -1353,7 +1353,7 @@ async function sendManualReviewEmail(order) {
       ['Teléfono de contacto', order.phone]
     ] : (isPlayStation || isSteam || isXbox || isNintendo || isEneba || isDiscord) ? [
       ['Producto', order.productName || (isSteam ? 'Steam Gift Cards' : isXbox ? 'Xbox Gift Cards' : isNintendo ? 'Nintendo Gift Cards' : isEneba ? 'Eneba Gift Cards' : 'PlayStation Gift Cards')],
-      [isSteam ? 'Saldo Steam / denominación' : isXbox ? 'Saldo Xbox / denominación' : isNintendo ? 'Saldo Nintendo / denominación' : isEneba ? 'Saldo Eneba / denominación' : 'Gift Card / denominación', order.packageType],
+      [isDiscord ? 'Producto digital' : isSteam ? 'Saldo Steam / denominación' : isXbox ? 'Saldo Xbox / denominación' : isNintendo ? 'Saldo Nintendo / denominación' : isEneba ? 'Saldo Eneba / denominación' : 'Gift Card / denominación', order.packageType],
       ['Cantidad', order.quantity || 1]
     ] : isRoblox ? [
       ['Producto', order.productName || 'Roblox'],
@@ -1369,7 +1369,7 @@ async function sendManualReviewEmail(order) {
   ].map(([label,value]) => isPlayStation || isClashOfClans || isSteam || isXbox || isNintendo || isEneba || isDiscord
     ? '<tr><td colspan="2" style="padding:12px 14px;border-bottom:1px solid #293029;background:#151b15;width:100%;box-sizing:border-box"><div style="font-size:11px;letter-spacing:.7px;text-transform:uppercase;color:#9ca895;margin-bottom:5px">'+label+'</div><div style="font-size:14px;line-height:1.5;color:#fff;font-weight:bold;text-align:left;overflow-wrap:anywhere;word-break:break-word;white-space:normal;max-width:100%">'+e(value)+'</div></td></tr>'
     : '<tr><td style="padding:9px 0;color:#b8c0b4">'+label+'</td><td style="padding:9px 0;text-align:right;color:#fff;font-weight:bold">'+e(value)+'</td></tr>').join('');
-  const emailTitle = isClashOfClans ? 'Tu pedido de Clash of Clans está en revisión' : isPlayStation ? 'Tu Gift Card PlayStation está en revisión'  : isSteam ? 'Tu saldo Steam está en revisión' : isXbox ? 'Tu Gift Card Xbox está en revisión' : isNintendo ? 'Tu Gift Card Nintendo está en revisión' : isEneba ? 'Tu Gift Card Eneba está en revisión' : 'Tu pedido está en revisión';
+  const emailTitle = isClashOfClans ? 'Tu pedido de Clash of Clans está en revisión' : isPlayStation ? 'Tu Gift Card PlayStation está en revisión'  : isSteam ? 'Tu saldo Steam está en revisión' : isXbox ? 'Tu Gift Card Xbox está en revisión' : isNintendo ? 'Tu Gift Card Nintendo está en revisión' : isEneba ? 'Tu Gift Card Eneba está en revisión' : isDiscord ? 'Tu producto Discord está en revisión' : 'Tu pedido está en revisión';
   const emailIntro = isClashOfClans
     ? 'Recibimos tu compra de Clash of Clans. No pudimos validar el pago automáticamente, así que nuestro equipo revisará tu comprobante. Te enviaremos una actualización cuando el pedido sea procesado.'
     : isPlayStation
@@ -2129,7 +2129,7 @@ const DEFAULT_CATALOG=[
   ['nintendo','Nintendo','giftcards','images/giftcards/nintendo.png','','0 vendidos',false],
   ['steam','Steam','giftcards','images/giftcards/steam.png','','0 vendidos',false],
   ['eneba','Eneba','giftcards','images/giftcards/eneba.png','','0 vendidos',false],
-  ['discord-nitro','Discord Nitro','giftcards','images/giftcards/discord-nitro.webp','','0 vendidos',false],
+  ['discord-nitro','Discord Nitro','giftcards','images/packages/discord/Discord-nitro.webp','','0 vendidos',false],
   ['discord-basic','Discord Basic','giftcards','images/packages/discord/Discord-nitro-basic.webp','','0 vendidos',false],
   ['spotify','Spotify','subscriptions','images/subscriptions/spotify.png','','0 vendidos',false],
   ['canva','Canva','subscriptions','images/subscriptions/canva.webp','','0 vendidos',false],
@@ -2158,6 +2158,7 @@ async function initializeDatabase() {
   );
   // Inicializa las Gift Cards de PlayStation solo si aún no tienen paquetes.
   // Si ya editaste precios o paquetes desde el panel, se conservan tal cual.
+  await Product.updateOne({ productId: 'discord-nitro', image: 'images/giftcards/discord-nitro.webp' }, { $set: { image: 'images/packages/discord/Discord-nitro.webp', updatedAt: new Date() } });
   // Discord Nitro y Basic: agrega precios iniciales solo si aún no hay paquetes configurados.
   for (const [productId, packages] of Object.entries(DEFAULT_DISCORD_PACKAGES)) {
     await Product.updateOne(
