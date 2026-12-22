@@ -1875,7 +1875,13 @@ app.put('/api/admin/catalogo/:productId', ...adminOnly, async (req, res) => {
   res.json({ success: true, product });
 });
 app.delete('/api/admin/catalogo/:productId', ...adminOnly, async (req, res) => {
-  const product = await Product.findOneAndDelete({ productId: cleanText(req.params.productId, 100) });
+  const requestedId = cleanText(req.params.productId, 100);
+  if (requestedId === 'discord') {
+    const result = await Product.deleteMany({ productId: { $in: ['discord-nitro', 'discord-basic'] } });
+    if (!result.deletedCount) return res.status(404).json({ success: false, error: 'Discord no se encontró en el catálogo.' });
+    return res.json({ success: true, deletedCount: result.deletedCount });
+  }
+  const product = await Product.findOneAndDelete({ productId: requestedId });
   if (!product) return res.status(404).json({ success: false, error: 'Producto no encontrado.' });
   res.json({ success: true });
 });
