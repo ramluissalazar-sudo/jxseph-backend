@@ -495,7 +495,7 @@ async function sendCustomerOrderPush(order) {
     if (id === 'free-fire' || id === 'freefire') { title = '¡Recarga completada con éxito!'; body = 'Tu recarga de Free Fire ya fue procesada. Pedido: ' + order.orderId; }
     else if (category.includes('gift') || ['playstation','xbox','nintendo','steam','eneba','discord-nitro'].includes(id)) { title = '¡Tu Gift Card está lista!'; body = 'El código de tu pedido ' + order.orderId + ' fue enviado a tu correo.'; }
     else if (category.includes('subscription') || ['spotify','canva','duolingo','netflix','hbo-max','disney-plus'].includes(id)) { title = '¡Tu suscripción está lista!'; body = 'Tu pedido ' + order.orderId + ' fue completado. Revisa tu correo.'; }
-    const payload = JSON.stringify({ title, body, url: '/', tag: 'cliente-pedido-' + order.orderId, icon: '/favicon.png', badge: '/favicon.png' });
+    const payload = JSON.stringify({ title, body, url: '/cuenta/perfil/mis-compras/', tag: 'cliente-pedido-' + order.orderId, icon: '/favicon.png', badge: '/favicon.png' });
     await Promise.all(subs.map(async item => {
       try { await webpush.sendNotification({ endpoint: item.endpoint, keys: item.keys }, payload, { TTL: 3600 }); }
       catch (err) { if (err.statusCode === 404 || err.statusCode === 410) await PushSubscription.deleteOne({ _id: item._id }); else console.error('[Push cliente]', err.message); }
