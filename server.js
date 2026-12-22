@@ -1747,7 +1747,9 @@ app.get('/api/catalogo', async (req, res) => {
         .filter(item => item.active !== false && item.maintenance !== true)
         .flatMap(item => Array.isArray(item.packages) ? item.packages.filter(pkg => pkg && pkg.active !== false) : []),
       active: discordOptions.some(item => item.active !== false),
-      maintenance: discordOptions.every(item => item.maintenance === true)
+      maintenance: discordOptions.every(item => item.maintenance === true),
+      showStock: discordOptions.some(item => item.showStock === true),
+      soldOut: discordOptions.every(item => item.soldOut === true)
     };
     if (visibleDiscord.active) products.push(visibleDiscord);
   }
