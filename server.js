@@ -339,10 +339,6 @@ const DEFAULT_PLAYSTATION_PACKAGES = [
   { packageId: 'ps-100', name: 'PSN Card 100$', description: 'Saldo PlayStation de 100 USD', priceBs: 114515.40, active: true, stock: -1 }
 ];
 
-const DEFAULT_DISCORD_PACKAGES = {
-  'discord-nitro': [{ packageId: 'discord-nitro', name: 'Discord Nitro', description: 'Producto digital Discord Nitro', priceBs: 12300, image: 'images/packages/discord/Discord-nitro.webp', pointsPerPurchase: 1, active: true, stock: -1 }],
-  'discord-basic': [{ packageId: 'discord-basic', name: 'Discord Basic', description: 'Producto digital Discord Basic', priceBs: 5300, image: 'images/packages/discord/Discord-nitro-basic.webp', pointsPerPurchase: 1, active: true, stock: -1 }]
-};
 
 const pointsLedgerSchema = new mongoose.Schema({
   userId: { type: mongoose.Schema.Types.ObjectId, ref: 'UserAuth', required: true, index: true },
@@ -2233,8 +2229,6 @@ const DEFAULT_CATALOG=[
   ['nintendo','Nintendo','giftcards','images/giftcards/nintendo.png','','0 vendidos',false],
   ['steam','Steam','giftcards','images/giftcards/steam.png','','0 vendidos',false],
   ['eneba','Eneba','giftcards','images/giftcards/eneba.png','','0 vendidos',false],
-  ['discord-nitro','Discord Nitro','giftcards','images/packages/discord/Discord-nitro.webp','','0 vendidos',false],
-  ['discord-basic','Discord Basic','giftcards','images/packages/discord/Discord-nitro-basic.webp','','0 vendidos',false],
   ['spotify','Spotify','subscriptions','images/subscriptions/spotify.png','','0 vendidos',false],
   ['canva','Canva','subscriptions','images/subscriptions/canva.webp','','0 vendidos',false],
   ['duolingo','Duolingo','subscriptions','images/subscriptions/duolingo.webp','','0 vendidos',false],
@@ -2260,16 +2254,6 @@ async function initializeDatabase() {
     { productId: 'roblox', $or: [{ packages: { $exists: false } }, { packages: { $size: 0 } }] },
     { $set: { packages: DEFAULT_ROBLOX_PACKAGES, updatedAt: new Date() } }
   );
-  // Inicializa las Gift Cards de PlayStation solo si aún no tienen paquetes.
-  // Si ya editaste precios o paquetes desde el panel, se conservan tal cual.
-  await Product.updateOne({ productId: 'discord-nitro', image: 'images/giftcards/discord-nitro.webp' }, { $set: { image: 'images/packages/discord/Discord-nitro.webp', updatedAt: new Date() } });
-  // Discord Nitro y Basic: agrega precios iniciales solo si aún no hay paquetes configurados.
-  for (const [productId, packages] of Object.entries(DEFAULT_DISCORD_PACKAGES)) {
-    await Product.updateOne(
-      { productId, $or: [{ packages: { $exists: false } }, { packages: { $size: 0 } }] },
-      { $set: { packages, updatedAt: new Date() } }
-    );
-  }
   await Product.updateOne(
     { productId: 'playstation', $or: [{ packages: { $exists: false } }, { packages: { $size: 0 } }] },
     { $set: { packages: DEFAULT_PLAYSTATION_PACKAGES, updatedAt: new Date() } }
