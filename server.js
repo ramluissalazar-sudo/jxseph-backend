@@ -1725,10 +1725,32 @@ app.get('/api/admin/comentarios', ...adminOnly, async (req, res) => {
 // CATÁLOGO Y MANTENIMIENTO: el panel admin puede gestionar la ficha de cada producto.
 // -----------------------------------------------------------------------------
 app.get('/api/catalogo', async (req, res) => {
-  const products = await Product.find({ active: true }).sort({ popular: -1, name: 1 }).lean();
-  const normalizedProducts = products;
+  // Nitro y Basic son opciones internas de la ficha Discord, no tarjetas independientes del catálogo.
+  const products = await Product.find({
+    active: true,
+    productId: { $nin: ['discord-nitro', 'discord-basic'] }
+  }).sort({ popular: -1, name: 1 }).lean();
+
+  const discordOptions = await Product.find({
+    productId: { $in: ['discord-nitro', 'discord-basic'] }
+  }).lean();
+  if (discordOptions.length) {
+    const nitro = discordOptions.find(item => item.productId === 'discord-nitro') || discordOptions[0];
+    const visibleDiscord = {
+      ...nitro,
+      productId: 'discord',
+      name: 'Discord',
+      category: 'giftcards',
+      image: 'images/giftcards/discord-nitro.webp',
+      active: discordOptions.some(item => item.active !== false),
+      maintenance: discordOptions.every(item => item.maintenance === true)
+    };
+    if (visibleDiscord.active) products.push(visibleDiscord);
+  }
+
+  products.sort((a, b) => Number(Boolean(b.popular)) - Number(Boolean(a.popular)) || String(a.name || '').localeCompare(String(b.name || '')));
   res.set('Cache-Control', 'no-store, max-age=0');
-  res.json({ success: true, products: normalizedProducts });
+  res.json({ success: true, products });
 });
 
 // El cliente envía heartbeat; la IP siempre procede de la conexión vista por el servidor.
