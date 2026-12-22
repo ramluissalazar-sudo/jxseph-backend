@@ -1742,6 +1742,10 @@ app.get('/api/catalogo', async (req, res) => {
       name: 'Discord',
       category: 'giftcards',
       image: 'images/giftcards/discord-nitro.webp',
+      // El catálogo calcula "Desde" con el paquete activo más económico entre Nitro y Basic.
+      packages: discordOptions
+        .filter(item => item.active !== false && item.maintenance !== true)
+        .flatMap(item => Array.isArray(item.packages) ? item.packages.filter(pkg => pkg && pkg.active !== false) : []),
       active: discordOptions.some(item => item.active !== false),
       maintenance: discordOptions.every(item => item.maintenance === true)
     };
