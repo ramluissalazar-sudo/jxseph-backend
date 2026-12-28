@@ -2219,6 +2219,7 @@ app.post('/api/mini-creadores/apply', requireAuth, async (req, res) => {
   if (!/^[A-Z0-9]{8,32}$/.test(code)) return res.status(400).json({ success: false, error: 'El código debe tener entre 8 y 32 caracteres y contener solo letras y números.' });
   let application = await MiniCreator.findOne({ userId: req.user._id });
   if (application && ['pending','active','removed'].includes(application.status)) return res.status(409).json({ success: false, error: application.status === 'pending' ? 'Ya tienes una solicitud pendiente.' : application.status === 'active' ? 'Ya eres Mini Creador.' : 'Tu participación fue retirada. Contacta con STRIX si deseas volver al programa.' });
+  if (await MiniCreator.countDocuments({ status: 'active' }) >= 8) return res.status(409).json({ success: false, error: 'El programa está completo por el momento. No estamos aceptando nuevas solicitudes.' });
   const occupied = await MiniCreator.findOne({ code, userId: { $ne: req.user._id } }).select('_id status').lean();
   if (occupied) return res.status(409).json({ success: false, error: 'Ese código ya está reservado o pertenece a otro creador. Elige uno diferente.' });
   try {
