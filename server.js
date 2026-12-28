@@ -2233,6 +2233,7 @@ app.post('/api/mini-creadores/apply', requireAuth, async (req, res) => {
     application.approvedAt = null;
     application.removedAt = null;
     await application.save();
+    await sendAdminPush('Nueva solicitud Mini Creador', `${application.nombre} · ${code}`, '/admin.html', 'mini-creator-' + application._id);
     res.status(201).json({ success: true, message: '¡Tu solicitud para Mini Creador STRIX ha sido enviada! Estamos revisando tu solicitud. Te avisaremos cuando sea aprobada.', application });
   } catch (err) {
     if (err.code === 11000) return res.status(409).json({ success: false, error: 'Ese código ya está reservado. Elige otro.' });
@@ -2259,7 +2260,11 @@ app.patch('/api/admin/mini-creadores/:id', ...adminOnly, async (req, res) => {
     if (!capacity || capacity.activeCount > 8) return res.status(409).json({ success: false, error: 'Ya hay ocho Mini Creadores activos. Retira uno antes de aprobar otra solicitud.' });
     const approved = await MiniCreator.findOneAndUpdate({ _id: creator._id, status: 'pending' }, { $set: { status: 'active', approvedAt: new Date(), updatedAt: new Date() } }, { new: true });
     if (!approved) { await MiniCreatorCapacity.updateOne({ _id: 'global' }, { $inc: { activeCount: -1 } }); return res.status(409).json({ success: false, error: 'La solicitud ya no está pendiente.' }); }
-    return res.json({ success: true, message: 'Mini Creador aprobado. Cupo asignado.' });
+    try {
+      const emailBody = '<p style="color:#b8c0b4;line-height:1.7">¡Tu solicitud fue aprobada! Ya formas parte del programa Mini Creadores de STRIX. Tu código está activo y puedes comenzar a compartirlo.</p><div style="padding:16px;background:#090d09;border:1px solid #293329;border-radius:10px;text-align:center"><div style="font-size:10px;color:#9ca895;letter-spacing:1.5px">TU CÓDIGO</div><strong style="display:block;margin-top:8px;color:#c6ff00;font-size:24px;letter-spacing:2px">' + escapeHtml(approved.code) + '</strong></div><p style="color:#b8c0b4;line-height:1.7">Entra a tu panel para copiar tu enlace y consultar tus compras atribuidas: <a href="https://strixstore.com/mini-creadores/" style="color:#c6ff00">Mini Creadores STRIX</a>.</p>';
+      await sendTransactionalEmail({ to: approved.email, subject: '¡Ya eres Mini Creador STRIX!', html: brandedEmail('¡Tu solicitud fue aprobada!', emailBody) });
+    } catch (emailError) { console.warn('[Mini Creadores] No se pudo enviar el correo de aprobación:', emailError.message); }
+    return res.json({ success: true, message: 'Mini Creador aprobado. Cupo asignado y notificación por correo intentada.' });
   }
   if (action === 'reject') {
     if (creator.status !== 'pending') return res.status(409).json({ success: false, error: 'Solo se pueden rechazar solicitudes pendientes.' });
