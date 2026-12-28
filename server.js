@@ -2208,7 +2208,7 @@ app.get('/api/mini-creadores/status', async (req, res) => {
 app.get('/api/mini-creadores/me', requireAuth, async (req, res) => {
   const application = await MiniCreator.findOne({ userId: req.user._id }).lean();
   if (!application) return res.json({ success: true, application: null, activeCreators: await MiniCreator.countDocuments({ status: 'active' }) });
-  if (application.status !== 'active') return res.json({ success: true, application, activeCreators: await MiniCreator.countDocuments({ status: 'active' }) });
+  if (!['active','removed'].includes(application.status)) return res.json({ success: true, application, activeCreators: await MiniCreator.countDocuments({ status: 'active' }) });
   const orders = await Order.find({ referralCreatorId: application._id, status: 'Completado', isTest: { $ne: true } }).select('orderId productId productName amountBs createdAt').sort({ createdAt: -1 }).limit(200).lean();
   const totalSalesBs = orders.reduce((sum, order) => sum + Number(order.amountBs || 0), 0);
   res.set('Cache-Control', 'no-store');
