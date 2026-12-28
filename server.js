@@ -1256,6 +1256,7 @@ app.post('/api/verificar-pago', paymentVerifyLimiter, optionalAuth, upload.singl
     fields.paymentVerification = { provider: 'Google Apps Script', verifiedAt: new Date(), response: providerData };
     const productError = await normalizeOrderProduct(fields);
     if (productError) return res.status(400).json({ success: false, ok: false, error: productError, mensaje: productError });
+    await applyMiniCreatorAttribution(fields, body);
     const order = await Order.create(fields);
     const pushToken = await createOrderPushToken(order);
     await sendAdminPush('Pago confirmado automáticamente', `${order.orderId} · ${order.productName || order.productId} · Bs ${Number(order.amountBs || 0).toFixed(2)}`, '/admin.html?pedido=' + encodeURIComponent(order.orderId), 'pago-' + order.orderId);
@@ -1321,6 +1322,7 @@ app.post('/api/pedidos/revision-manual', manualReviewLimiter, optionalAuth, uplo
     fields.paymentMethod = 'Pago Móvil — revisión manual';
     const productError = await normalizeOrderProduct(fields);
     if (productError) return res.status(400).json({ success: false, ok: false, error: productError, mensaje: productError });
+    await applyMiniCreatorAttribution(fields, body);
     const order = await Order.create(fields);
     const pushToken = await createOrderPushToken(order);
     await sendManualReviewEmail(order);
