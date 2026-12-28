@@ -1078,18 +1078,25 @@ async function resolveAuthoritativePaymentAmount(body) {
   const subtotal = Number(selectedPackage.priceBs) * quantity;
   let discount = 0;
   const couponCode = cleanText(body.couponCode || body.cupon, 40).toUpperCase();
+  let referralCode = '';
   if (couponCode) {
-    const now = new Date();
-    const coupon = await Coupon.findOne({ code: couponCode, active: true }).lean();
-    const couponValid = coupon &&
-      (!coupon.startsAt || coupon.startsAt <= now) &&
-      (!coupon.expiresAt || coupon.expiresAt >= now) &&
-      (!coupon.usageLimit || coupon.usageLimit === 0 || coupon.usedCount < coupon.usageLimit) &&
-      (!coupon.productIds?.length || coupon.productIds.includes(productId));
-    if (!couponValid) return { error: 'El cupón ya no es válido para este pedido.' };
-    discount = subtotal * (coupon.discountPercent / 100);
+    const creator = await MiniCreator.findOne({ code: couponCode, status: 'active' }).select('_id code').lean();
+    if (creator) {
+      referralCode = creator.code;
+      discount = subtotal * 0.02;
+    } else {
+      const now = new Date();
+      const coupon = await Coupon.findOne({ code: couponCode, active: true }).lean();
+      const couponValid = coupon &&
+        (!coupon.startsAt || coupon.startsAt <= now) &&
+        (!coupon.expiresAt || coupon.expiresAt >= now) &&
+        (!coupon.usageLimit || coupon.usageLimit === 0 || coupon.usedCount < coupon.usageLimit) &&
+        (!coupon.productIds?.length || coupon.productIds.includes(productId));
+      if (!couponValid) return { error: 'El cupón ya no es válido para este pedido.' };
+      discount = subtotal * (coupon.discountPercent / 100);
+    }
   }
-  return { amountBs: Math.max(0, Number((subtotal - discount).toFixed(2))), source: 'catalog', quantity, product, selectedPackage, couponCode, discountBs: Number(discount.toFixed(2)) };
+  return { amountBs: Math.max(0, Number((subtotal - discount).toFixed(2))), source: 'catalog', quantity, product, selectedPackage, couponCode: referralCode ? '' : couponCode, referralCode, discountBs: Number(discount.toFixed(2)) };
 }
 
 // Email syntax only; this does not verify ownership or a Supercell account.
@@ -1140,7 +1147,7 @@ function orderFieldsFromBody(body, user, ip, receiptImage = '') {
 
 
 async function applyMiniCreatorAttribution(fields, body) {
-  const code = cleanText(body?.referralCode || body?.creatorCode || body?.miniCreatorCode || '', 32).toUpperCase();
+  const code = cleanText(body?.referralCode || body?.creatorCode || body?.miniCreatorCode || body?.couponCode || body?.cupon || '', 32).toUpperCase();
   if (!/^[A-Z0-9]{4,8}$/.test(code)) return;
   const creator = await MiniCreator.findOne({ code, status: 'active' }).select('_id code').lean();
   if (!creator) return;
@@ -1252,7 +1259,10 @@ app.post('/api/verificar-pago', paymentVerifyLimiter, optionalAuth, upload.singl
 
     fields.paymentVerified = true;
     fields.paymentVerificationStatus = 'verified';
-    if (pricing.source === 'catalog') fields.couponCode = pricing.couponCode || '';
+    if (pricing.source === 'catalog') {
+      fields.couponCode = pricing.couponCode || '';
+      fields.discountBs = pricing.discountBs || 0;
+    }
     fields.paymentVerification = { provider: 'Google Apps Script', verifiedAt: new Date(), response: providerData };
     const productError = await normalizeOrderProduct(fields);
     if (productError) return res.status(400).json({ success: false, ok: false, error: productError, mensaje: productError });
@@ -1960,13 +1970,19 @@ app.post('/api/cupones/validar', async (req, res) => {
   const amountBs = hasAmount ? Number(req.body.amountBs) : null;
   const productId = cleanText(req.body?.productId, 100);
   if (!code || !productId || (hasAmount && (!Number.isFinite(amountBs) || amountBs <= 0))) return res.status(400).json({ success: false, error: 'Código, producto o monto no válido.' });
+  const creator = await MiniCreator.findOne({ code, status: 'active' }).select('_id code').lean();
+  if (creator) {
+    const discountPercent = 2;
+    const discountBs = hasAmount ? Math.round(amountBs * discountPercent) / 100 : null;
+    return res.json({ success: true, valid: true, code: creator.code, type: 'mini_creator', discountPercent, discountBs, totalBs: hasAmount ? Math.max(0, amountBs - discountBs) : null });
+  }
   const coupon = await Coupon.findOne({ code, active: true }).lean();
   const now = new Date();
   if (!coupon || (coupon.startsAt && coupon.startsAt > now) || (coupon.expiresAt && coupon.expiresAt < now) || (coupon.usageLimit > 0 && coupon.usedCount >= coupon.usageLimit) || (coupon.productIds.length && !coupon.productIds.includes(productId))) {
     return res.status(404).json({ success: false, valid: false, error: 'Cupón no válido o vencido.' });
   }
   const discountBs = hasAmount ? Math.round(amountBs * coupon.discountPercent) / 100 : null;
-  res.json({ success: true, valid: true, code, discountPercent: coupon.discountPercent, discountBs, totalBs: hasAmount ? Math.max(0, amountBs - discountBs) : null });
+  res.json({ success: true, valid: true, code, type: 'coupon', discountPercent: coupon.discountPercent, discountBs, totalBs: hasAmount ? Math.max(0, amountBs - discountBs) : null });
 });
 app.get('/api/admin/cupones', ...adminOnly, async (req, res) => {
   const coupons = await Coupon.find().sort({ createdAt: -1 }).lean();
