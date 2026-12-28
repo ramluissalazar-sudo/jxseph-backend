@@ -2216,7 +2216,7 @@ app.get('/api/mini-creadores/me', requireAuth, async (req, res) => {
 });
 app.post('/api/mini-creadores/apply', requireAuth, async (req, res) => {
   const code = cleanText(req.body?.code, 32).toUpperCase();
-  if (!/^[A-Z0-9]{8,32}$/.test(code)) return res.status(400).json({ success: false, error: 'El código debe tener entre 4 y 8 caracteres y contener solo letras y números.' });
+  if (!/^[A-Z0-9]{4,8}$/.test(code)) return res.status(400).json({ success: false, error: 'El código debe tener entre 4 y 8 caracteres y contener solo letras y números.' });
   let application = await MiniCreator.findOne({ userId: req.user._id });
   if (application && ['pending','active','removed'].includes(application.status)) return res.status(409).json({ success: false, error: application.status === 'pending' ? 'Ya tienes una solicitud pendiente.' : application.status === 'active' ? 'Ya eres Mini Creador.' : 'Tu participación fue retirada. Contacta con STRIX si deseas volver al programa.' });
   if (await MiniCreator.countDocuments({ status: 'active' }) >= 8) return res.status(409).json({ success: false, error: 'El programa está completo por el momento. No estamos aceptando nuevas solicitudes.' });
