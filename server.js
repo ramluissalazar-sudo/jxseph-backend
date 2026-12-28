@@ -2209,10 +2209,25 @@ app.get('/api/mini-creadores/me', requireAuth, async (req, res) => {
   const application = await MiniCreator.findOne({ userId: req.user._id }).lean();
   if (!application) return res.json({ success: true, application: null, activeCreators: await MiniCreator.countDocuments({ status: 'active' }) });
   if (!['active','removed'].includes(application.status)) return res.json({ success: true, application, activeCreators: await MiniCreator.countDocuments({ status: 'active' }) });
-  const orders = await Order.find({ referralCreatorId: application._id, status: 'Completado', isTest: { $ne: true } }).select('orderId productId productName amountBs createdAt').sort({ createdAt: -1 }).limit(200).lean();
-  const totalSalesBs = orders.reduce((sum, order) => sum + Number(order.amountBs || 0), 0);
-  res.set('Cache-Control', 'no-store');
-  res.json({ success: true, application, metrics: { completedOrders: orders.length, totalSalesBs }, orders });
+  const salesFilter = { referralCreatorId: application._id, status: 'Completado', isTest: { $ne: true } };
+  const [orders, totals] = await Promise.all([
+    Order.find(salesFilter).select('orderId productId productName amountBs createdAt').sort({ createdAt: -1 }).limit(200).lean(),
+    Order.aggregate([
+      { $match: salesFilter },
+      { $group: { _id: null, completedOrders: { $sum: 1 }, totalSalesBs: { $sum: '$amountBs' } } }
+    ])
+  ]);
+  const completedOrders = Number(totals[0]?.completedOrders || 0);
+  const totalSalesBs = Number(totals[0]?.totalSalesBs || 0);
+  const commissionRate = 0.02;
+  const commissionBs = Number((totalSalesBs * commissionRate).toFixed(2));
+  res.set('Cache-Control', 'no-store, max-age=0');
+  res.json({
+    success: true,
+    application,
+    metrics: { completedOrders, totalSalesBs, commissionRate, commissionBs },
+    orders
+  });
 });
 app.post('/api/mini-creadores/apply', requireAuth, async (req, res) => {
   const code = cleanText(req.body?.code, 32).toUpperCase();
