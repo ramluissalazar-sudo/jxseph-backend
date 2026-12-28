@@ -1166,7 +1166,7 @@ app.post('/api/pedidos', paymentLimiter, optionalAuth, async (req, res) => {
     if (req.user && fields.email !== req.user.email) return res.status(403).json({ success: false, error: 'El correo del pedido debe coincidir con tu sesión.' });
     const productError = await normalizeOrderProduct(fields);
     if (productError) return res.status(400).json({ success: false, ok: false, error: productError, mensaje: productError });
-    await applyMiniCreatorAttribution(fields, body);
+    await applyMiniCreatorAttribution(fields, req.body || {});
     const order = await Order.create(fields);
     const pushToken = await createOrderPushToken(order);
     await sendAdminPush('Nuevo pedido en STRIX', `${order.orderId} · ${order.productName || order.productId} · Bs ${Number(order.amountBs || 0).toFixed(2)}`, '/admin.html?pedido=' + encodeURIComponent(order.orderId), 'pedido-' + order.orderId);
