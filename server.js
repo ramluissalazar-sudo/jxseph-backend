@@ -146,8 +146,21 @@ const userAuthSchema = new mongoose.Schema({
 }, { minimize: false });
 const UserAuth = mongoose.models.UserAuth || mongoose.model('UserAuth', userAuthSchema);
 
+const miniCreatorSchema = new mongoose.Schema({
+  userId: { type: mongoose.Schema.Types.ObjectId, ref: 'UserAuth', required: true, unique: true, index: true },
+  nombre: { type: String, default: '' }, email: { type: String, required: true, lowercase: true, trim: true },
+  requestedCode: { type: String, required: true, uppercase: true, trim: true },
+  code: { type: String, default: null, uppercase: true, trim: true, unique: true, sparse: true },
+  status: { type: String, enum: ['pending','active','rejected','removed'], default: 'pending', index: true },
+  createdAt: { type: Date, default: Date.now }, approvedAt: { type: Date, default: null }, removedAt: { type: Date, default: null }, updatedAt: { type: Date, default: Date.now }
+}, { minimize: false });
+const MiniCreator = mongoose.models.MiniCreator || mongoose.model('MiniCreator', miniCreatorSchema);
+
+
 const orderSchema = new mongoose.Schema({
   orderId: { type: String, unique: true, required: true, index: true },
+  referralCode: { type: String, default: '', uppercase: true, trim: true, index: true },
+  referralCreatorId: { type: mongoose.Schema.Types.ObjectId, ref: 'MiniCreator', default: null, index: true },
   userId: { type: mongoose.Schema.Types.ObjectId, ref: 'UserAuth', default: null, index: true },
   identifier: { type: String, default: '', lowercase: true, trim: true, index: true },
   email: { type: String, default: '', lowercase: true, trim: true },
@@ -1121,6 +1134,16 @@ function orderFieldsFromBody(body, user, ip, receiptImage = '') {
   };
 }
 
+
+async function applyMiniCreatorAttribution(fields, body) {
+  const code = cleanText(body?.referralCode || body?.creatorCode || body?.miniCreatorCode || '', 32).toUpperCase();
+  if (!/^[A-Z0-9]{8,32}$/.test(code)) return;
+  const creator = await MiniCreator.findOne({ code, status: 'active' }).select('_id code').lean();
+  if (!creator) return;
+  fields.referralCode = creator.code;
+  fields.referralCreatorId = creator._id;
+}
+
 app.post('/api/pedidos', paymentLimiter, optionalAuth, async (req, res) => {
   try {
     const receipt = getReceipt(req);
@@ -1139,6 +1162,7 @@ app.post('/api/pedidos', paymentLimiter, optionalAuth, async (req, res) => {
     if (req.user && fields.email !== req.user.email) return res.status(403).json({ success: false, error: 'El correo del pedido debe coincidir con tu sesión.' });
     const productError = await normalizeOrderProduct(fields);
     if (productError) return res.status(400).json({ success: false, ok: false, error: productError, mensaje: productError });
+    await applyMiniCreatorAttribution(fields, body);
     const order = await Order.create(fields);
     const pushToken = await createOrderPushToken(order);
     await sendAdminPush('Nuevo pedido en STRIX', `${order.orderId} · ${order.productName || order.productId} · Bs ${Number(order.amountBs || 0).toFixed(2)}`, '/admin.html?pedido=' + encodeURIComponent(order.orderId), 'pedido-' + order.orderId);
@@ -2166,6 +2190,81 @@ app.post('/api/admin/deliver', ...adminOnly, async (req, res) => {
 });
 
 // -----------------------------------------------------------------------------
+
+// -----------------------------------------------------------------------------
+// MINI CREADORES: solicitudes, códigos únicos y cupo máximo de ocho activos.
+// -----------------------------------------------------------------------------
+app.get('/api/mini-creadores/status', async (req, res) => {
+  const activeCreators = await MiniCreator.countDocuments({ status: 'active' });
+  res.set('Cache-Control', 'no-store');
+  res.json({ success: true, activeCreators, maxCreators: 8, availableSlots: Math.max(0, 8 - activeCreators) });
+});
+app.get('/api/mini-creadores/me', requireAuth, async (req, res) => {
+  const application = await MiniCreator.findOne({ userId: req.user._id }).lean();
+  if (!application) return res.json({ success: true, application: null, activeCreators: await MiniCreator.countDocuments({ status: 'active' }) });
+  if (application.status !== 'active') return res.json({ success: true, application, activeCreators: await MiniCreator.countDocuments({ status: 'active' }) });
+  const orders = await Order.find({ referralCreatorId: application._id, status: 'Completado', isTest: { $ne: true } }).select('orderId productId productName amountBs createdAt').sort({ createdAt: -1 }).limit(200).lean();
+  const totalSalesBs = orders.reduce((sum, order) => sum + Number(order.amountBs || 0), 0);
+  res.set('Cache-Control', 'no-store');
+  res.json({ success: true, application, metrics: { completedOrders: orders.length, totalSalesBs }, orders });
+});
+app.post('/api/mini-creadores/apply', requireAuth, async (req, res) => {
+  const code = cleanText(req.body?.code, 32).toUpperCase();
+  if (!/^[A-Z0-9]{8,32}$/.test(code)) return res.status(400).json({ success: false, error: 'El código debe tener entre 8 y 32 caracteres y contener solo letras y números.' });
+  let application = await MiniCreator.findOne({ userId: req.user._id });
+  if (application && ['pending','active','removed'].includes(application.status)) return res.status(409).json({ success: false, error: application.status === 'pending' ? 'Ya tienes una solicitud pendiente.' : application.status === 'active' ? 'Ya eres Mini Creador.' : 'Tu participación fue retirada. Contacta con STRIX si deseas volver al programa.' });
+  const occupied = await MiniCreator.findOne({ code, userId: { $ne: req.user._id } }).select('_id status').lean();
+  if (occupied) return res.status(409).json({ success: false, error: 'Ese código ya está reservado o pertenece a otro creador. Elige uno diferente.' });
+  try {
+    if (!application) application = new MiniCreator({ userId: req.user._id });
+    application.nombre = cleanText(req.user.nombre, 100);
+    application.email = req.user.email;
+    application.requestedCode = code;
+    application.code = code;
+    application.status = 'pending';
+    application.createdAt = new Date();
+    application.updatedAt = new Date();
+    application.approvedAt = null;
+    application.removedAt = null;
+    await application.save();
+    res.status(201).json({ success: true, message: '¡Tu solicitud para Mini Creador STRIX ha sido enviada! Estamos revisando tu solicitud. Te avisaremos cuando sea aprobada.', application });
+  } catch (err) {
+    if (err.code === 11000) return res.status(409).json({ success: false, error: 'Ese código ya está reservado. Elige otro.' });
+    throw err;
+  }
+});
+app.get('/api/admin/mini-creadores', ...adminOnly, async (req, res) => {
+  const creators = await MiniCreator.find().sort({ createdAt: -1 }).lean();
+  const ids = creators.map(c => c._id);
+  const totals = ids.length ? await Order.aggregate([{ $match: { referralCreatorId: { $in: ids }, status: 'Completado', isTest: { $ne: true } } }, { $group: { _id: '$referralCreatorId', completedOrders: { $sum: 1 }, totalSalesBs: { $sum: '$amountBs' } } }]) : [];
+  const byId = new Map(totals.map(x => [String(x._id), x]));
+  res.json({ success: true, creators: creators.map(c => ({ ...c, ...(byId.get(String(c._id)) || { completedOrders: 0, totalSalesBs: 0 }) })) });
+});
+app.patch('/api/admin/mini-creadores/:id', ...adminOnly, async (req, res) => {
+  if (!validObjectId(req.params.id)) return res.status(400).json({ success: false, error: 'Solicitud no válida.' });
+  const action = cleanText(req.body?.action, 20);
+  const creator = await MiniCreator.findById(req.params.id);
+  if (!creator) return res.status(404).json({ success: false, error: 'Solicitud no encontrada.' });
+  if (action === 'approve') {
+    if (creator.status !== 'pending') return res.status(409).json({ success: false, error: 'La solicitud ya no está pendiente.' });
+    const active = await MiniCreator.countDocuments({ status: 'active' });
+    if (active >= 8) return res.status(409).json({ success: false, error: 'Ya hay ocho Mini Creadores activos. Retira uno antes de aprobar otra solicitud.' });
+    creator.status = 'active'; creator.approvedAt = new Date(); creator.updatedAt = new Date(); await creator.save();
+    return res.json({ success: true, message: 'Mini Creador aprobado. Cupo asignado.' });
+  }
+  if (action === 'reject') {
+    if (creator.status !== 'pending') return res.status(409).json({ success: false, error: 'Solo se pueden rechazar solicitudes pendientes.' });
+    creator.status = 'rejected'; creator.code = null; creator.updatedAt = new Date(); await creator.save();
+    return res.json({ success: true, message: 'Solicitud rechazada. El código quedó libre.' });
+  }
+  if (action === 'remove') {
+    if (creator.status !== 'active') return res.status(409).json({ success: false, error: 'Solo se puede retirar a un creador activo.' });
+    creator.status = 'removed'; creator.removedAt = new Date(); creator.updatedAt = new Date(); await creator.save();
+    return res.json({ success: true, message: 'Creador retirado. El cupo fue liberado y el historial se conserva.' });
+  }
+  return res.status(400).json({ success: false, error: 'Acción no válida.' });
+});
+
 // ADMIN: usuarios, estadísticas y pagos
 // -----------------------------------------------------------------------------
 app.get('/api/admin/usuarios', ...adminOnly, async (req, res) => {
