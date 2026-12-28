@@ -2287,6 +2287,16 @@ app.patch('/api/admin/mini-creadores/:id', ...adminOnly, async (req, res) => {
     await MiniCreator.updateOne({ _id: creator._id, status: 'pending' }, { $set: { status: 'rejected', updatedAt: new Date() }, $unset: { code: 1 } });
     return res.json({ success: true, message: 'Solicitud rechazada. El código quedó libre.' });
   }
+  if (action === 'reactivate') {
+    if (creator.status !== 'removed') return res.status(409).json({ success: false, error: 'Solo se puede reactivar a un creador retirado.' });
+    let capacity;
+    try { capacity = await MiniCreatorCapacity.findOneAndUpdate({ _id: 'global', activeCount: { $lt: 8 } }, { $inc: { activeCount: 1 } }, { new: true, upsert: true }); }
+    catch (err) { if (err.code === 11000) return res.status(409).json({ success: false, error: 'Ya hay ocho Mini Creadores activos. Retira uno antes de reactivar a otro.' }); throw err; }
+    if (!capacity || capacity.activeCount > 8) return res.status(409).json({ success: false, error: 'Ya hay ocho Mini Creadores activos. Retira uno antes de reactivar a otro.' });
+    const restored = await MiniCreator.findOneAndUpdate({ _id: creator._id, status: 'removed' }, { $set: { status: 'active', reactivatedAt: new Date(), updatedAt: new Date() }, $unset: { removedAt: 1 } }, { new: true });
+    if (!restored) { await MiniCreatorCapacity.updateOne({ _id: 'global' }, { $inc: { activeCount: -1 } }); return res.status(409).json({ success: false, error: 'El creador ya no está retirado.' }); }
+    return res.json({ success: true, message: 'Mini Creador reactivado. Su código vuelve a aceptar compras y conserva su historial.' });
+  }
   if (action === 'remove') {
     if (creator.status !== 'active') return res.status(409).json({ success: false, error: 'Solo se puede retirar a un creador activo.' });
     const removed = await MiniCreator.findOneAndUpdate({ _id: creator._id, status: 'active' }, { $set: { status: 'removed', removedAt: new Date(), updatedAt: new Date() } }, { new: true });
