@@ -1171,6 +1171,14 @@ app.post('/api/pedidos', paymentLimiter, optionalAuth, async (req, res) => {
     if (!fields.packageType) return res.status(400).json({ success: false, error: 'Falta seleccionar el paquete.' });
     if (!(fields.amountBs > 0)) return res.status(400).json({ success: false, error: 'El monto del pedido no es válido.' });
     if (req.user && fields.email !== req.user.email) return res.status(403).json({ success: false, error: 'El correo del pedido debe coincidir con tu sesión.' });
+    const pricing = await resolveAuthoritativePaymentAmount(req.body || {});
+    if (pricing?.error) return res.status(400).json({ success: false, error: pricing.error });
+    if (pricing?.source === 'catalog') {
+      if (Math.abs(fields.amountBs - pricing.amountBs) > 0.01) return res.status(400).json({ success: false, error: 'El monto del pedido no coincide con el precio oficial.' });
+      fields.amountBs = pricing.amountBs;
+      fields.discountBs = pricing.discountBs || 0;
+      fields.couponCode = pricing.couponCode || '';
+    }
     const productError = await normalizeOrderProduct(fields);
     if (productError) return res.status(400).json({ success: false, ok: false, error: productError, mensaje: productError });
     await applyMiniCreatorAttribution(fields, req.body || {});
@@ -1312,6 +1320,14 @@ app.post('/api/pedidos/revision-manual', manualReviewLimiter, optionalAuth, uplo
     if (!fields.receiptImage) return res.status(400).json({ success: false, error: 'Adjunta el comprobante para que el equipo pueda revisar el pago.' });
     if (!/^\d{6}$/.test(fields.reference)) return res.status(400).json({ success: false, error: 'La referencia debe contener seis dígitos.' });
     if (req.user && fields.email !== req.user.email && !['clash-of-clans','discord-nitro','discord-basic'].includes(fields.productId)) return res.status(403).json({ success: false, error: 'El correo debe coincidir con tu sesión.' });
+    const pricing = await resolveAuthoritativePaymentAmount(body);
+    if (pricing?.error) return res.status(400).json({ success: false, error: pricing.error });
+    if (pricing?.source === 'catalog') {
+      if (Math.abs(fields.amountBs - pricing.amountBs) > 0.01) return res.status(400).json({ success: false, error: 'El monto del pedido no coincide con el precio oficial.' });
+      fields.amountBs = pricing.amountBs;
+      fields.discountBs = pricing.discountBs || 0;
+      fields.couponCode = pricing.couponCode || '';
+    }
     const productStatus = fields.productId ? await Product.findOne({ productId: fields.productId }).select('maintenance maintenanceMessage').lean() : null;
     if (productStatus?.maintenance) return res.status(423).json({ success: false, maintenance: true, error: productStatus.maintenanceMessage || 'Este juego está temporalmente en mantenimiento.' });
     const verifiedReference = await PaymentReference.findOne({ reference: fields.reference }).lean();
