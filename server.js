@@ -156,6 +156,10 @@ const miniCreatorSchema = new mongoose.Schema({
 }, { minimize: false });
 const MiniCreator = mongoose.models.MiniCreator || mongoose.model('MiniCreator', miniCreatorSchema);
 
+const miniCreatorCapacitySchema = new mongoose.Schema({ _id: { type: String, default: 'global' }, activeCount: { type: Number, default: 0, min: 0 } }, { collection: 'mini_creator_capacity' });
+const MiniCreatorCapacity = mongoose.models.MiniCreatorCapacity || mongoose.model('MiniCreatorCapacity', miniCreatorCapacitySchema);
+
+
 
 const orderSchema = new mongoose.Schema({
   orderId: { type: String, unique: true, required: true, index: true },
@@ -2247,19 +2251,24 @@ app.patch('/api/admin/mini-creadores/:id', ...adminOnly, async (req, res) => {
   if (!creator) return res.status(404).json({ success: false, error: 'Solicitud no encontrada.' });
   if (action === 'approve') {
     if (creator.status !== 'pending') return res.status(409).json({ success: false, error: 'La solicitud ya no está pendiente.' });
-    const active = await MiniCreator.countDocuments({ status: 'active' });
-    if (active >= 8) return res.status(409).json({ success: false, error: 'Ya hay ocho Mini Creadores activos. Retira uno antes de aprobar otra solicitud.' });
-    creator.status = 'active'; creator.approvedAt = new Date(); creator.updatedAt = new Date(); await creator.save();
+    let capacity;
+    try { capacity = await MiniCreatorCapacity.findOneAndUpdate({ _id: 'global', activeCount: { $lt: 8 } }, { $inc: { activeCount: 1 } }, { new: true, upsert: true }); }
+    catch (err) { if (err.code === 11000) return res.status(409).json({ success: false, error: 'Ya hay ocho Mini Creadores activos. Retira uno antes de aprobar otra solicitud.' }); throw err; }
+    if (!capacity || capacity.activeCount > 8) return res.status(409).json({ success: false, error: 'Ya hay ocho Mini Creadores activos. Retira uno antes de aprobar otra solicitud.' });
+    const approved = await MiniCreator.findOneAndUpdate({ _id: creator._id, status: 'pending' }, { $set: { status: 'active', approvedAt: new Date(), updatedAt: new Date() } }, { new: true });
+    if (!approved) { await MiniCreatorCapacity.updateOne({ _id: 'global' }, { $inc: { activeCount: -1 } }); return res.status(409).json({ success: false, error: 'La solicitud ya no está pendiente.' }); }
     return res.json({ success: true, message: 'Mini Creador aprobado. Cupo asignado.' });
   }
   if (action === 'reject') {
     if (creator.status !== 'pending') return res.status(409).json({ success: false, error: 'Solo se pueden rechazar solicitudes pendientes.' });
-    creator.status = 'rejected'; creator.code = null; creator.updatedAt = new Date(); await creator.save();
+    await MiniCreator.updateOne({ _id: creator._id, status: 'pending' }, { $set: { status: 'rejected', updatedAt: new Date() }, $unset: { code: 1 } });
     return res.json({ success: true, message: 'Solicitud rechazada. El código quedó libre.' });
   }
   if (action === 'remove') {
     if (creator.status !== 'active') return res.status(409).json({ success: false, error: 'Solo se puede retirar a un creador activo.' });
-    creator.status = 'removed'; creator.removedAt = new Date(); creator.updatedAt = new Date(); await creator.save();
+    const removed = await MiniCreator.findOneAndUpdate({ _id: creator._id, status: 'active' }, { $set: { status: 'removed', removedAt: new Date(), updatedAt: new Date() } }, { new: true });
+    if (!removed) return res.status(409).json({ success: false, error: 'El creador ya no está activo.' });
+    await MiniCreatorCapacity.updateOne({ _id: 'global', activeCount: { $gt: 0 } }, { $inc: { activeCount: -1 } });
     return res.json({ success: true, message: 'Creador retirado. El cupo fue liberado y el historial se conserva.' });
   }
   return res.status(400).json({ success: false, error: 'Acción no válida.' });
@@ -2346,6 +2355,7 @@ const DEFAULT_CATALOG=[
 async function initializeDatabase() {
   try { await PushSubscription.collection.dropIndex('endpoint_1'); } catch (_) {}
   await PushSubscription.updateMany({ audience: { $exists: false } }, { $set: { audience: 'admin', orderIds: [] } });
+  await MiniCreatorCapacity.updateOne({ _id: 'global' }, { $setOnInsert: { activeCount: await MiniCreator.countDocuments({ status: 'active' }) } }, { upsert: true });
   await GameStatus.bulkWrite(DEFAULT_GAMES.map(([gameId, name]) => ({ updateOne: { filter: { gameId }, update: { $setOnInsert: { gameId, name, maintenance: false } }, upsert: true } })));
   await Product.bulkWrite(DEFAULT_CATALOG.map(product=>({
     updateOne:{filter:{productId:product.productId},update:{$setOnInsert:product},upsert:true}
