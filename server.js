@@ -626,6 +626,7 @@ app.get('/api/health', (req, res) => res.json({ success: true, status: 'ok', dat
 // HL_API_KEY se conserva como alias de la cuenta 1 para no interrumpir la configuración actual.
 // Configuración: HL_API_KEY_1 (o HL_API_KEY), HL_API_KEY_2 ... HL_API_KEY_6.
 let hlNextKeyIndex = 0;
+const hlKeyBlockedUntil = new Map(); // Cuenta temporalmente apartada tras error 401/403/429.
 
 function getHlGamingKeys() {
   const configured = [
@@ -685,9 +686,14 @@ async function processUidVerification(rawUid, ip) {
       }
     }
 
-    const keys = getHlGamingKeys();
-    if (!keys.length) {
+    const configuredKeys = getHlGamingKeys();
+    if (!configuredKeys.length) {
       return { valid: false, error: 'El servicio de verificación no está configurado. Añade HL_API_KEY o HL_API_KEY_1 en Render.' };
+    }
+    const now = Date.now();
+    const keys = configuredKeys.filter(item => (hlKeyBlockedUntil.get(item.account) || 0) <= now);
+    if (!keys.length) {
+      return { valid: false, error: 'Todas las cuentas HL Gaming están temporalmente bloqueadas por errores de clave, permisos o cuota. Revisa las variables y cuotas en HL Gaming.' };
     }
 
     // Reparte las consultas entre las claves disponibles. Si una clave falla
@@ -732,6 +738,9 @@ async function processUidVerification(rawUid, ip) {
 
         if ([401, 403, 429].includes(status)) {
           lastAccountError = safeMessage;
+          // No volver a gastar cuota con una clave que ya sabemos que falló.
+          // Se vuelve a probar automáticamente después de 24 horas.
+          hlKeyBlockedUntil.set(account.account, Date.now() + 24 * 60 * 60 * 1000);
           hlNextKeyIndex = (index + 1) % keys.length;
           continue;
         }
