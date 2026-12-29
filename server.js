@@ -622,28 +622,12 @@ app.get('/', (req, res) => res.json({ service: 'STRIX Store API', status: 'onlin
 app.get('/api/health', (req, res) => res.json({ success: true, status: 'ok', database: mongoose.connection.readyState === 1 ? 'connected' : 'connecting' }));
 
 // -----------------------------------------------------------------------------
-// FREE FIRE UID - cache MongoDB + cinco credenciales configuradas en Render
-// FREE_FIRE_API_ACCOUNTS='[{"useruid":"...","apiKey":"..."}, ...]'
-// o FREE_FIRE_API_1_USERUID / FREE_FIRE_API_1_KEY hasta _5.
+// FREE FIRE UID - prueba inicial HL Gaming API v2 con una sola clave.
+// La rotación de las seis cuentas se añadirá después de validar esta conexión.
 // -----------------------------------------------------------------------------
-function loadFreeFireAccounts() {
-  if (process.env.FREE_FIRE_API_ACCOUNTS) {
-    try {
-      const parsed = JSON.parse(process.env.FREE_FIRE_API_ACCOUNTS);
-      if (Array.isArray(parsed)) return parsed.filter(x => x && x.useruid && x.apiKey).slice(0, 6);
-    } catch (err) { console.error('[Free Fire] FREE_FIRE_API_ACCOUNTS no contiene JSON válido.'); }
-  }
-  const list = [];
-  for (let i = 1; i <= 6; i++) {
-    const useruid = process.env[`FREE_FIRE_API_${i}_USERUID`];
-    const apiKey = process.env[`FREE_FIRE_API_${i}_KEY`];
-    if (useruid && apiKey) list.push({ useruid, apiKey });
-  }
-  return list;
-}
 async function processUidVerification(rawUid, ip) {
   const uid = cleanText(rawUid, 24);
-  if (!/^\\d{6,15}$/.test(uid)) {
+  if (!/^\d{6,15}$/.test(uid)) {
     await VerificationLog.create({ ip, uid, success: false, playerName: '', error: 'UID con formato no válido.' });
     return { valid: false, error: 'Introduce un UID numérico válido (entre 6 y 15 dígitos).' };
   }
