@@ -103,7 +103,8 @@ const VisitorSession=mongoose.models.VisitorSession||mongoose.model('VisitorSess
 
 const cacheSchema = new mongoose.Schema({
   uid: { type: String, unique: true, required: true, index: true },
-  nombre: { type: String, required: true },
+  nombre: { type: String, default: '' },
+  valid: { type: Boolean, default: true },
   createdAt: { type: Date, default: Date.now }
 });
 const CacheModel = mongoose.models.uids_cache || mongoose.model('uids_cache', cacheSchema);
@@ -642,53 +643,94 @@ function loadFreeFireAccounts() {
 }
 async function processUidVerification(rawUid, ip) {
   const uid = cleanText(rawUid, 24);
-  if (!/^\d{6,20}$/.test(uid)) {
+  if (!/^\\d{6,15}$/.test(uid)) {
     await VerificationLog.create({ ip, uid, success: false, playerName: '', error: 'UID con formato no válido.' });
-    return { valid: false, error: 'Introduce un UID numérico válido.' };
+    return { valid: false, error: 'Introduce un UID numérico válido (entre 6 y 15 dígitos).' };
   }
+
+  const region = 'US';
   try {
     const cached = await CacheModel.findOne({ uid }).lean();
     if (cached) {
-      await VerificationLog.create({ ip, uid, success: true, playerName: cached.nombre, error: '' });
-      return { valid: true, AccountName: cached.nombre, playerName: cached.nombre, cached: true };
-    }
-    const accounts = loadFreeFireAccounts();
-    if (!accounts.length) return { valid: false, error: 'El servicio de verificación no está configurado.' };
-
-    let playerName = '';
-    for (const account of accounts) {
-      const url = new URL('https://proapis.hlgamingofficial.com/main/games/freefire/validation/api');
-      url.searchParams.set('sectionName', 'freefireValidation');
-      url.searchParams.set('useruid', account.useruid);
-      url.searchParams.set('api', account.apiKey);
-      url.searchParams.set('uid', uid);
-      url.searchParams.set('region', 'US');
-      try {
-        const response = await fetch(url, { signal: AbortSignal.timeout(12000) });
-        const body = await response.text();
-        if (!response.ok || body.trim().startsWith('<')) continue;
-        const data = JSON.parse(body);
-        const quotaError = data.error_code === 'QUOTA_LIMIT_REACHED' || data.status === 'quota_exceeded' || data.error === 'Auth Failed';
-        if (quotaError) continue;
-        if (data.result?.valid && data.result?.AccountName) {
-          playerName = cleanText(data.result.AccountName, 100);
-          break;
+      // Los resultados negativos solo se conservan 10 minutos para no volver
+      // a gastar cuota por el mismo UID inexistente en consultas repetidas.
+      if (cached.valid === false) {
+        const age = Date.now() - new Date(cached.createdAt || 0).getTime();
+        if (age >= 0 && age < 10 * 60 * 1000) {
+          await VerificationLog.create({ ip, uid, success: false, playerName: '', error: 'UID no encontrado (caché).' });
+          return { valid: false, error: 'UID no encontrado en la región seleccionada.', cached: true };
         }
-      } catch (err) {
-        console.warn('[Free Fire] Una cuenta API falló; se prueba la siguiente:', err.message);
+        await CacheModel.deleteOne({ _id: cached._id });
+      } else if (cached.nombre) {
+        await VerificationLog.create({ ip, uid, success: true, playerName: cached.nombre, error: '' });
+        return { valid: true, AccountName: cached.nombre, playerName: cached.nombre, cached: true };
       }
     }
-    if (!playerName) {
-      await VerificationLog.create({ ip, uid, success: false, playerName: 'No encontrado', error: 'UID no válido o cuentas API agotadas.' });
-      return { valid: false, error: 'UID no válido o servicio temporalmente no disponible.' };
+
+    const apiKey = String(process.env.HL_API_KEY || '').trim();
+    if (!apiKey) return { valid: false, error: 'El servicio de verificación no está configurado (HL_API_KEY).' };
+
+    const url = new URL('https://apis.hlgamingofficial.com/apis/games/modules/freefire/accounts/validation/accountValidation');
+    url.searchParams.set('uid', uid);
+    url.searchParams.set('region', region);
+
+    const response = await fetch(url, {
+      method: 'GET',
+      headers: { 'X-API-KEY': apiKey, 'Accept': 'application/json' },
+      signal: AbortSignal.timeout(12000)
+    });
+    const bodyText = await response.text();
+    let payload;
+    try { payload = JSON.parse(bodyText); }
+    catch (_) {
+      console.error('[Free Fire] HL Gaming devolvió una respuesta no JSON. HTTP:', response.status);
+      await VerificationLog.create({ ip, uid, success: false, playerName: '', error: 'Respuesta inválida de HL Gaming.' });
+      return { valid: false, error: 'El verificador recibió una respuesta inesperada. Inténtalo más tarde.' };
     }
-    await CacheModel.updateOne({ uid }, { $setOnInsert: { uid, nombre: playerName } }, { upsert: true });
+
+    if (!response.ok || payload?.error) {
+      const status = response.status;
+      const providerMessage = cleanText(payload?.error?.message || payload?.message || '', 180);
+      const safeMessage = status === 401
+        ? 'La clave HL_API_KEY no es válida o está revocada.'
+        : status === 403
+          ? 'HL Gaming no permite esta consulta con la cuenta o el plan actual.'
+          : status === 429
+            ? 'La cuota de la cuenta HL Gaming se ha agotado.'
+            : 'HL Gaming no está disponible temporalmente.';
+      console.warn('[Free Fire] HL Gaming error:', { status, message: providerMessage });
+      await VerificationLog.create({ ip, uid, success: false, playerName: '', error: safeMessage });
+      return { valid: false, error: safeMessage };
+    }
+
+    const result = payload?.data || payload;
+    if (result?.exists === false) {
+      await CacheModel.updateOne(
+        { uid },
+        { $set: { nombre: '', valid: false, createdAt: new Date() } },
+        { upsert: true }
+      );
+      await VerificationLog.create({ ip, uid, success: false, playerName: '', error: 'UID no encontrado en HL Gaming.' });
+      return { valid: false, error: 'UID no encontrado en la región seleccionada.', cached: false };
+    }
+
+    const playerName = cleanText(result?.metadata?.nickname || result?.nickname || '', 100);
+    if (result?.exists !== true || !playerName) {
+      await VerificationLog.create({ ip, uid, success: false, playerName: '', error: 'Respuesta incompleta de HL Gaming.' });
+      return { valid: false, error: 'HL Gaming no pudo confirmar la cuenta. Inténtalo más tarde.' };
+    }
+
+    await CacheModel.updateOne(
+      { uid },
+      { $set: { nombre: playerName, valid: true, createdAt: new Date() } },
+      { upsert: true }
+    );
     await VerificationLog.create({ ip, uid, success: true, playerName, error: '' });
     return { valid: true, AccountName: playerName, playerName, cached: false };
   } catch (err) {
-    try { await VerificationLog.create({ ip, uid, success: false, playerName: 'Error de servidor', error: err.message }); } catch (_) {}
-    console.error('[Free Fire] Error de verificación:', err.message);
-    return { valid: false, error: 'Error interno al verificar el UID.' };
+    try { await VerificationLog.create({ ip, uid, success: false, playerName: '', error: err.message }); } catch (_) {}
+    console.error('[Free Fire] Error de verificación HL Gaming:', err.message);
+    return { valid: false, error: 'No se pudo conectar con HL Gaming. Inténtalo más tarde.' };
   }
 }
 app.get('/verificar', verifyLimiter, async (req, res) => {
