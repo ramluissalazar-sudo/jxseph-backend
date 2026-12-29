@@ -622,9 +622,43 @@ app.get('/', (req, res) => res.json({ service: 'STRIX Store API', status: 'onlin
 app.get('/api/health', (req, res) => res.json({ success: true, status: 'ok', database: mongoose.connection.readyState === 1 ? 'connected' : 'connecting' }));
 
 // -----------------------------------------------------------------------------
-// FREE FIRE UID - prueba inicial HL Gaming API v2 con una sola clave.
-// La rotación de las seis cuentas se añadirá después de validar esta conexión.
-// -----------------------------------------------------------------------------
+// FREE FIRE UID - HL Gaming API v2 con rotación segura de hasta seis cuentas.
+// HL_API_KEY se conserva como alias de la cuenta 1 para no interrumpir la configuración actual.
+// Configuración: HL_API_KEY_1 (o HL_API_KEY), HL_API_KEY_2 ... HL_API_KEY_6.
+let hlNextKeyIndex = 0;
+
+function getHlGamingKeys() {
+  const configured = [
+    process.env.HL_API_KEY_1 || process.env.HL_API_KEY,
+    process.env.HL_API_KEY_2,
+    process.env.HL_API_KEY_3,
+    process.env.HL_API_KEY_4,
+    process.env.HL_API_KEY_5,
+    process.env.HL_API_KEY_6
+  ];
+  const seen = new Set();
+  return configured
+    .map((key, index) => ({ key: String(key || '').trim(), account: index + 1 }))
+    .filter(item => {
+      if (!item.key || seen.has(item.key)) return false;
+      seen.add(item.key);
+      return true;
+    });
+}
+
+function getHlErrorStatus(response, payload) {
+  const value = payload?.error?.status || payload?.error?.httpStatus || response.status;
+  const status = Number(value);
+  return Number.isFinite(status) ? status : response.status;
+}
+
+function getHlSafeError(status) {
+  if (status === 401) return 'La clave HL Gaming no es válida o está revocada.';
+  if (status === 403) return 'HL Gaming no permite esta consulta con la cuenta o el plan actual.';
+  if (status === 429) return 'La cuota de las cuentas HL Gaming configuradas se ha agotado.';
+  return 'HL Gaming no está disponible temporalmente.';
+}
+
 async function processUidVerification(rawUid, ip) {
   const uid = cleanText(rawUid, 24);
   if (!/^\d{6,15}$/.test(uid)) {
@@ -636,8 +670,8 @@ async function processUidVerification(rawUid, ip) {
   try {
     const cached = await CacheModel.findOne({ uid }).lean();
     if (cached) {
-      // Los resultados negativos solo se conservan 10 minutos para no volver
-      // a gastar cuota por el mismo UID inexistente en consultas repetidas.
+      // Los resultados negativos se conservan 10 minutos para no gastar
+      // otra petición por el mismo UID inexistente.
       if (cached.valid === false) {
         const age = Date.now() - new Date(cached.createdAt || 0).getTime();
         if (age >= 0 && age < 10 * 60 * 1000) {
@@ -651,66 +685,95 @@ async function processUidVerification(rawUid, ip) {
       }
     }
 
-    const apiKey = String(process.env.HL_API_KEY || '').trim();
-    if (!apiKey) return { valid: false, error: 'El servicio de verificación no está configurado (HL_API_KEY).' };
-
-    const url = new URL('https://apis.hlgamingofficial.com/apis/games/modules/freefire/accounts/validation/accountValidation');
-    url.searchParams.set('uid', uid);
-    url.searchParams.set('region', region);
-
-    const response = await fetch(url, {
-      method: 'GET',
-      headers: { 'X-API-KEY': apiKey, 'Accept': 'application/json' },
-      signal: AbortSignal.timeout(12000)
-    });
-    const bodyText = await response.text();
-    let payload;
-    try { payload = JSON.parse(bodyText); }
-    catch (_) {
-      console.error('[Free Fire] HL Gaming devolvió una respuesta no JSON. HTTP:', response.status);
-      await VerificationLog.create({ ip, uid, success: false, playerName: '', error: 'Respuesta inválida de HL Gaming.' });
-      return { valid: false, error: 'El verificador recibió una respuesta inesperada. Inténtalo más tarde.' };
+    const keys = getHlGamingKeys();
+    if (!keys.length) {
+      return { valid: false, error: 'El servicio de verificación no está configurado. Añade HL_API_KEY o HL_API_KEY_1 en Render.' };
     }
 
-    if (!response.ok || payload?.error) {
-      const status = response.status;
-      const providerMessage = cleanText(payload?.error?.message || payload?.message || '', 180);
-      const safeMessage = status === 401
-        ? 'La clave HL_API_KEY no es válida o está revocada.'
-        : status === 403
-          ? 'HL Gaming no permite esta consulta con la cuenta o el plan actual.'
-          : status === 429
-            ? 'La cuota de la cuenta HL Gaming se ha agotado.'
-            : 'HL Gaming no está disponible temporalmente.';
-      console.warn('[Free Fire] HL Gaming error:', { status, message: providerMessage });
-      await VerificationLog.create({ ip, uid, success: false, playerName: '', error: safeMessage });
-      return { valid: false, error: safeMessage };
-    }
+    // Reparte las consultas entre las claves disponibles. Si una clave falla
+    // por autenticación, permisos o cuota, prueba la siguiente sin repetir UID
+    // inexistentes ni hacer reintentos ilimitados.
+    const firstIndex = hlNextKeyIndex % keys.length;
+    let lastAccountError = null;
 
-    const result = payload?.data || payload;
-    if (result?.exists === false) {
+    for (let attempt = 0; attempt < keys.length; attempt++) {
+      const index = (firstIndex + attempt) % keys.length;
+      const account = keys[index];
+      const url = new URL('https://apis.hlgamingofficial.com/apis/games/modules/freefire/accounts/validation/accountValidation');
+      url.searchParams.set('uid', uid);
+      url.searchParams.set('region', region);
+
+      let response;
+      let payload;
+      try {
+        response = await fetch(url, {
+          method: 'GET',
+          headers: { 'X-API-KEY': account.key, 'Accept': 'application/json' },
+          signal: AbortSignal.timeout(12000)
+        });
+        const bodyText = await response.text();
+        try { payload = JSON.parse(bodyText); }
+        catch (_) {
+          console.error('[Free Fire] HL Gaming devolvió una respuesta no JSON. HTTP:', response.status, 'Cuenta:', account.account);
+          await VerificationLog.create({ ip, uid, success: false, playerName: '', error: 'Respuesta inválida de HL Gaming.' });
+          return { valid: false, error: 'El verificador recibió una respuesta inesperada. Inténtalo más tarde.' };
+        }
+      } catch (requestError) {
+        // Un fallo de red/timeout suele afectar al proveedor completo. No se
+        // multiplican llamadas a las otras cinco claves por un problema global.
+        throw requestError;
+      }
+
+      const status = getHlErrorStatus(response, payload);
+      if (!response.ok || payload?.error) {
+        const providerMessage = cleanText(payload?.error?.message || payload?.error?.description || payload?.message || '', 180);
+        const safeMessage = getHlSafeError(status);
+        console.warn('[Free Fire] HL Gaming error:', { status, account: account.account, message: providerMessage });
+
+        if ([401, 403, 429].includes(status)) {
+          lastAccountError = safeMessage;
+          hlNextKeyIndex = (index + 1) % keys.length;
+          continue;
+        }
+
+        await VerificationLog.create({ ip, uid, success: false, playerName: '', error: safeMessage });
+        return { valid: false, error: safeMessage };
+      }
+
+      // Cualquier respuesta válida de la API consume solo una cuenta.
+      hlNextKeyIndex = (index + 1) % keys.length;
+      const result = payload?.data || payload;
+
+      // exists:false significa que el jugador no existe en US. No es un fallo
+      // de la clave: se detiene aquí y NO se consulta ninguna otra cuenta.
+      if (result?.exists === false) {
+        await CacheModel.updateOne(
+          { uid },
+          { $set: { nombre: '', valid: false, createdAt: new Date() } },
+          { upsert: true }
+        );
+        await VerificationLog.create({ ip, uid, success: false, playerName: '', error: 'UID no encontrado en HL Gaming.' });
+        return { valid: false, error: 'UID no encontrado en la región seleccionada.', cached: false };
+      }
+
+      const playerName = cleanText(result?.metadata?.nickname || result?.nickname || '', 100);
+      if (result?.exists !== true || !playerName) {
+        await VerificationLog.create({ ip, uid, success: false, playerName: '', error: 'Respuesta incompleta de HL Gaming.' });
+        return { valid: false, error: 'HL Gaming no pudo confirmar la cuenta. Inténtalo más tarde.' };
+      }
+
       await CacheModel.updateOne(
         { uid },
-        { $set: { nombre: '', valid: false, createdAt: new Date() } },
+        { $set: { nombre: playerName, valid: true, createdAt: new Date() } },
         { upsert: true }
       );
-      await VerificationLog.create({ ip, uid, success: false, playerName: '', error: 'UID no encontrado en HL Gaming.' });
-      return { valid: false, error: 'UID no encontrado en la región seleccionada.', cached: false };
+      await VerificationLog.create({ ip, uid, success: true, playerName, error: '' });
+      return { valid: true, AccountName: playerName, playerName, cached: false };
     }
 
-    const playerName = cleanText(result?.metadata?.nickname || result?.nickname || '', 100);
-    if (result?.exists !== true || !playerName) {
-      await VerificationLog.create({ ip, uid, success: false, playerName: '', error: 'Respuesta incompleta de HL Gaming.' });
-      return { valid: false, error: 'HL Gaming no pudo confirmar la cuenta. Inténtalo más tarde.' };
-    }
-
-    await CacheModel.updateOne(
-      { uid },
-      { $set: { nombre: playerName, valid: true, createdAt: new Date() } },
-      { upsert: true }
-    );
-    await VerificationLog.create({ ip, uid, success: true, playerName, error: '' });
-    return { valid: true, AccountName: playerName, playerName, cached: false };
+    const finalError = lastAccountError || 'No hay cuentas HL Gaming disponibles.';
+    await VerificationLog.create({ ip, uid, success: false, playerName: '', error: finalError });
+    return { valid: false, error: finalError };
   } catch (err) {
     try { await VerificationLog.create({ ip, uid, success: false, playerName: '', error: err.message }); } catch (_) {}
     console.error('[Free Fire] Error de verificación HL Gaming:', err.message);
