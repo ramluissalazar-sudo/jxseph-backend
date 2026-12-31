@@ -2485,7 +2485,7 @@ function publicTournament(tournament) {
     rules: data.rules, showRoom: roomVisible,
     roomId: roomVisible ? data.roomId : '', roomPassword: roomVisible ? data.roomPassword : '',
     winnerUid: data.winnerUid, winnerName: data.winnerName, booyahImage: data.booyahImage,
-    participants: (data.participants || []).map(p => ({ id: String(p._id), uid: p.uid, playerName: p.playerName, registeredAt: p.registeredAt })),
+    participants: (data.participants || []).map(p => ({ id: String(p._id), uidMasked: String(p.uid || '').length > 4 ? String(p.uid).slice(0, 2) + '••••' + String(p.uid).slice(-2) : String(p.uid || ''), playerName: p.playerName, registeredAt: p.registeredAt })),
     createdAt: data.createdAt, updatedAt: data.updatedAt
   };
 }
@@ -2524,7 +2524,7 @@ app.post('/api/torneos/inscripcion', tournamentSignupLimiter, async (req, res) =
   }
   res.status(201).json({ success: true, message: '¡Inscripción confirmada! Ya estás dentro del torneo.', participant: { uid, playerName }, participantCount: updated.participantCount });
 });
-function adminTournament(tournament) { const data = publicTournament(tournament); if (!data) return null; data.roomId = tournament.roomId || ''; data.roomPassword = tournament.roomPassword || ''; data.showRoom = tournament.showRoom === true; return data; }
+function adminTournament(tournament) { const data = publicTournament(tournament); if (!data) return null; data.participants = (tournament.participants || []).map(p => ({ id: String(p._id), uid: p.uid, playerName: p.playerName, registeredAt: p.registeredAt })); data.roomId = tournament.roomId || ''; data.roomPassword = tournament.roomPassword || ''; data.showRoom = tournament.showRoom === true; return data; }
 app.get('/api/admin/torneos', ...adminOnly, async (req, res) => {
   const tournaments = await Tournament.find().sort({ createdAt: -1 }).limit(100).lean();
   res.set('Cache-Control', 'no-store, max-age=0');
