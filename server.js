@@ -2474,16 +2474,18 @@ app.patch('/api/admin/mini-creadores/:id', ...adminOnly, async (req, res) => {
 
  
 // TORNEOS STRIX: consulta pública, inscripción verificada y administración.
-function publicTournament(tournament) {
+function publicTournament(tournament, registeredUid = '') {
   if (!tournament) return null;
   const data = tournament.toObject ? tournament.toObject() : { ...tournament };
   const roomVisible = data.status === 'live' && data.showRoom === true;
+  const uidForStatus = /^[0-9]{6,15}$/.test(String(registeredUid || '')) ? String(registeredUid) : '';
+  const alreadyRegistered = !!uidForStatus && (data.participants || []).some(p => String(p.uid) === uidForStatus);
   return {
     id: String(data._id), title: data.title, description: data.description, game: data.game,
     format: data.format, mode: data.mode, maxPlayers: data.maxPlayers,
     participantCount: data.participantCount || data.participants?.length || 0,
     status: data.status, freeEntry: data.freeEntry, startsAt: data.startsAt,
-    rules: data.rules, showRoom: roomVisible,
+    rules: data.rules, showRoom: roomVisible, alreadyRegistered,
     roomId: roomVisible ? data.roomId : '', roomPassword: roomVisible ? data.roomPassword : '',
     winnerUid: data.winnerUid, winnerName: data.winnerName, winners: (data.winners || []).slice(0, 3).map(w => ({ place: w.place, name: w.name, uid: w.uid, prize: w.prize })), booyahImage: data.booyahImage,
     participants: (data.participants || []).map(p => ({ id: String(p._id), uidMasked: String(p.uid || '').length > 4 ? String(p.uid).slice(0, 2) + '••••' + String(p.uid).slice(-2) : String(p.uid || ''), playerName: p.playerName, registeredAt: p.registeredAt })),
@@ -2493,7 +2495,8 @@ function publicTournament(tournament) {
 app.get('/api/torneos/activo', async (req, res) => {
   const tournament = await Tournament.findOne({ published: true, status: { $ne: 'draft' } }).sort({ createdAt: -1 }).lean();
   res.set('Cache-Control', 'no-store, max-age=0');
-  res.json({ success: true, tournament: publicTournament(tournament) });
+  const registeredUid = String(req.query.uid || '').trim();
+  res.json({ success: true, tournament: publicTournament(tournament, registeredUid) });
 });
 app.post('/api/torneos/verificar-id', tournamentVerifyLimiter, async (req, res) => {
   const uid = String(req.body?.uid || '').trim();
