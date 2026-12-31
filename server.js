@@ -2518,7 +2518,7 @@ function adminTournament(tournament) { const data = publicTournament(tournament)
 app.get('/api/admin/torneos', ...adminOnly, async (req, res) => {
   const tournaments = await Tournament.find().sort({ createdAt: -1 }).limit(100).lean();
   res.set('Cache-Control', 'no-store, max-age=0');
-  res.json({ success: true, tournaments: tournaments.map(publicTournament) });
+  res.json({ success: true, tournaments: tournaments.map(adminTournament) });
 });
 app.post('/api/admin/torneos', ...adminOnly, async (req, res) => {
   const title = cleanText(req.body?.title || 'Torneo STRIX', 120);
