@@ -70,6 +70,8 @@ app.use(express.urlencoded({ extended: true, limit: '1mb' }));
 const generalLimiter = rateLimit({ windowMs: 15 * 60 * 1000, limit: 400, standardHeaders: 'draft-8', legacyHeaders: false });
 const authLimiter = rateLimit({ windowMs: 15 * 60 * 1000, limit: 20, standardHeaders: 'draft-8', legacyHeaders: false, message: { success: false, message: 'Demasiados intentos. Prueba de nuevo más tarde.' } });
 const verifyLimiter = rateLimit({ windowMs: 60 * 1000, limit: 15, standardHeaders: 'draft-8', legacyHeaders: false });
+const tournamentVerifyLimiter = rateLimit({ windowMs: 10 * 60 * 1000, limit: 100, standardHeaders: 'draft-8', legacyHeaders: false });
+const tournamentSignupLimiter = rateLimit({ windowMs: 10 * 60 * 1000, limit: 100, standardHeaders: 'draft-8', legacyHeaders: false });
 const paymentLimiter = rateLimit({ windowMs: 10 * 60 * 1000, limit: 10, standardHeaders: 'draft-8', legacyHeaders: false });
 const paymentVerifyLimiter = rateLimit({ windowMs: 10 * 60 * 1000, limit: 30, standardHeaders: 'draft-8', legacyHeaders: false, message: { ok: false, success: false, retryable: true, mensaje: 'Estamos verificando tu pago. Continúa esperando.' } });
 const manualReviewLimiter = rateLimit({ windowMs: 10 * 60 * 1000, limit: 5, standardHeaders: 'draft-8', legacyHeaders: false, message: { success: false, error: 'Ya recibimos demasiadas solicitudes. Contacta con soporte si necesitas ayuda.' } });
@@ -2492,7 +2494,15 @@ app.get('/api/torneos/activo', async (req, res) => {
   res.set('Cache-Control', 'no-store, max-age=0');
   res.json({ success: true, tournament: publicTournament(tournament) });
 });
-app.post('/api/torneos/inscripcion', verifyLimiter, async (req, res) => {
+app.post('/api/torneos/verificar-id', tournamentVerifyLimiter, async (req, res) => {
+  const uid = String(req.body?.uid || '').trim();
+  if (!/^[0-9]{6,15}$/.test(uid)) return res.status(400).json({ success: false, valid: false, error: 'Introduce un UID de 6 a 15 dígitos.' });
+  const tournament = await Tournament.findOne({ published: true, status: 'open' }).select('_id').sort({ createdAt: -1 }).lean();
+  if (!tournament) return res.status(409).json({ success: false, valid: false, error: 'No hay inscripciones abiertas en este momento.' });
+  const result = await processUidVerification(uid, req.clientIp);
+  res.json({ success: !!result?.valid, valid: !!result?.valid, playerName: result?.playerName || result?.AccountName || null, cached: !!result?.cached, error: result?.error || null });
+});
+app.post('/api/torneos/inscripcion', tournamentSignupLimiter, async (req, res) => {
   const uid = String(req.body?.uid || '').trim();
   if (!/^[0-9]{6,15}$/.test(uid)) return res.status(400).json({ success: false, error: 'Introduce un ID de Free Fire válido de entre 6 y 15 dígitos.' });
   const tournament = await Tournament.findOne({ published: true, status: 'open' }).sort({ createdAt: -1 });
