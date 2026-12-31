@@ -181,6 +181,7 @@ const tournamentSchema = new mongoose.Schema({
   showRoom: { type: Boolean, default: false },
   winnerUid: { type: String, default: '', maxlength: 20 },
   winnerName: { type: String, default: '', maxlength: 100 },
+  winners: [{ place: { type: Number, min: 1, max: 3 }, name: { type: String, maxlength: 100 }, uid: { type: String, maxlength: 20 }, prize: { type: String, maxlength: 120 } }],
   booyahImage: { type: String, default: '' },
   participants: [{
     uid: { type: String, required: true },
@@ -2484,7 +2485,7 @@ function publicTournament(tournament) {
     status: data.status, freeEntry: data.freeEntry, startsAt: data.startsAt,
     rules: data.rules, showRoom: roomVisible,
     roomId: roomVisible ? data.roomId : '', roomPassword: roomVisible ? data.roomPassword : '',
-    winnerUid: data.winnerUid, winnerName: data.winnerName, booyahImage: data.booyahImage,
+    winnerUid: data.winnerUid, winnerName: data.winnerName, winners: (data.winners || []).slice(0, 3).map(w => ({ place: w.place, name: w.name, uid: w.uid, prize: w.prize })), booyahImage: data.booyahImage,
     participants: (data.participants || []).map(p => ({ id: String(p._id), uidMasked: String(p.uid || '').length > 4 ? String(p.uid).slice(0, 2) + '••••' + String(p.uid).slice(-2) : String(p.uid || ''), playerName: p.playerName, registeredAt: p.registeredAt })),
     createdAt: data.createdAt, updatedAt: data.updatedAt
   };
@@ -2569,6 +2570,10 @@ app.patch('/api/admin/torneos/:id', ...adminOnly, async (req, res) => {
   if (body.showRoom !== undefined) tournament.showRoom = body.showRoom === true;
   if (body.winnerUid !== undefined) tournament.winnerUid = cleanText(body.winnerUid, 20);
   if (body.winnerName !== undefined) tournament.winnerName = cleanText(body.winnerName, 100);
+  if (body.winners !== undefined) {
+    if (!Array.isArray(body.winners)) return res.status(400).json({ success: false, error: 'El podio debe ser una lista de ganadores.' });
+    tournament.winners = body.winners.slice(0, 3).map((w, i) => ({ place: i + 1, name: cleanText(w?.name, 100), uid: cleanText(w?.uid, 20), prize: cleanText(w?.prize, 120) })).filter(w => w.name);
+  }
   tournament.updatedAt = new Date();
   await tournament.save();
   res.json({ success: true, tournament: adminTournament(tournament) });
