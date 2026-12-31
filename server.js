@@ -2581,6 +2581,12 @@ app.patch('/api/admin/torneos/:id', ...adminOnly, async (req, res) => {
   await tournament.save();
   res.json({ success: true, tournament: adminTournament(tournament) });
 });
+app.delete('/api/admin/torneos/:id', ...adminOnly, async (req, res) => {
+  if (!validObjectId(req.params.id)) return res.status(400).json({ success: false, error: 'Torneo no válido.' });
+  const deleted = await Tournament.findByIdAndDelete(req.params.id);
+  if (!deleted) return res.status(404).json({ success: false, error: 'Torneo no encontrado.' });
+  res.json({ success: true, message: 'Torneo eliminado correctamente.' });
+});
 app.post('/api/admin/torneos/:id/booyah', ...adminOnly, upload.single('booyah'), async (req, res) => {
   if (!validObjectId(req.params.id)) return res.status(400).json({ success: false, error: 'Torneo no válido.' });
   if (!req.file) return res.status(400).json({ success: false, error: 'Selecciona una imagen JPG, PNG o WEBP.' });
