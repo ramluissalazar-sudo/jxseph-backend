@@ -2514,6 +2514,7 @@ app.post('/api/torneos/inscripcion', verifyLimiter, async (req, res) => {
   }
   res.status(201).json({ success: true, message: '¡Inscripción confirmada! Ya estás dentro del torneo.', participant: { uid, playerName }, participantCount: updated.participantCount });
 });
+function adminTournament(tournament) { const data = publicTournament(tournament); if (!data) return null; data.roomId = tournament.roomId || ''; data.roomPassword = tournament.roomPassword || ''; data.showRoom = tournament.showRoom === true; return data; }
 app.get('/api/admin/torneos', ...adminOnly, async (req, res) => {
   const tournaments = await Tournament.find().sort({ createdAt: -1 }).limit(100).lean();
   res.set('Cache-Control', 'no-store, max-age=0');
@@ -2530,7 +2531,7 @@ app.post('/api/admin/torneos', ...adminOnly, async (req, res) => {
     startsAt: req.body?.startsAt ? new Date(req.body.startsAt) : null,
     rules: cleanText(req.body?.rules, 5000), updatedAt: new Date()
   });
-  res.status(201).json({ success: true, tournament: publicTournament(tournament) });
+  res.status(201).json({ success: true, tournament: adminTournament(tournament) });
 });
 app.patch('/api/admin/torneos/:id', ...adminOnly, async (req, res) => {
   if (!validObjectId(req.params.id)) return res.status(400).json({ success: false, error: 'Torneo no válido.' });
@@ -2560,7 +2561,7 @@ app.patch('/api/admin/torneos/:id', ...adminOnly, async (req, res) => {
   if (body.winnerName !== undefined) tournament.winnerName = cleanText(body.winnerName, 100);
   tournament.updatedAt = new Date();
   await tournament.save();
-  res.json({ success: true, tournament: publicTournament(tournament) });
+  res.json({ success: true, tournament: adminTournament(tournament) });
 });
 app.post('/api/admin/torneos/:id/booyah', ...adminOnly, upload.single('booyah'), async (req, res) => {
   if (!validObjectId(req.params.id)) return res.status(400).json({ success: false, error: 'Torneo no válido.' });
@@ -2570,7 +2571,7 @@ app.post('/api/admin/torneos/:id/booyah', ...adminOnly, upload.single('booyah'),
   tournament.booyahImage = 'data:' + req.file.mimetype + ';base64,' + req.file.buffer.toString('base64');
   tournament.updatedAt = new Date();
   await tournament.save();
-  res.json({ success: true, message: 'Captura del Booyah guardada.', tournament: publicTournament(tournament) });
+  res.json({ success: true, message: 'Captura del Booyah guardada.', tournament: adminTournament(tournament) });
 });
 app.delete('/api/admin/torneos/:id/participantes/:participantId', ...adminOnly, async (req, res) => {
   if (!validObjectId(req.params.id) || !validObjectId(req.params.participantId)) return res.status(400).json({ success: false, error: 'Inscripción no válida.' });
@@ -2580,7 +2581,7 @@ app.delete('/api/admin/torneos/:id/participantes/:participantId', ...adminOnly, 
     { new: true }
   );
   if (!updated) return res.status(404).json({ success: false, error: 'Jugador no encontrado.' });
-  res.json({ success: true, tournament: publicTournament(updated) });
+  res.json({ success: true, tournament: adminTournament(updated) });
 });
  
 // ADMIN: usuarios, estadísticas y pagos
