@@ -693,7 +693,7 @@ function getHlSafeError(status) {
 
 async function processUidVerification(rawUid, ip) {
   const uid = cleanText(rawUid, 24);
-  if (!/^\d{6,15}$/.test(uid)) {
+  if (!/^[0-9]{6,15}$/.test(uid)) {
     await VerificationLog.create({ ip, uid, success: false, playerName: '', error: 'UID con formato no válido.' });
     return { valid: false, error: 'Introduce un UID numérico válido (entre 6 y 15 dígitos).' };
   }
