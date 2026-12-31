@@ -159,6 +159,37 @@ const MiniCreator = mongoose.models.MiniCreator || mongoose.model('MiniCreator',
 
 const miniCreatorCapacitySchema = new mongoose.Schema({ _id: { type: String, default: 'global' }, activeCount: { type: Number, default: 0, min: 0 } }, { collection: 'mini_creator_capacity' });
 const MiniCreatorCapacity = mongoose.models.MiniCreatorCapacity || mongoose.model('MiniCreatorCapacity', miniCreatorCapacitySchema);
+ 
+// Torneos STRIX: un documento por edición, con inscripciones y resultados persistidos.
+const tournamentSchema = new mongoose.Schema({
+  title: { type: String, default: 'Torneo STRIX', trim: true, maxlength: 120 },
+  description: { type: String, default: '', maxlength: 3000 },
+  game: { type: String, default: 'Free Fire' },
+  format: { type: String, enum: ['BR'], default: 'BR' },
+  mode: { type: String, enum: ['Solo', 'Dúo', 'Escuadra'], default: 'Solo' },
+  maxPlayers: { type: Number, default: 50, min: 1, max: 500 },
+  participantCount: { type: Number, default: 0, min: 0 },
+  status: { type: String, enum: ['draft','open','closed','live','finished'], default: 'draft', index: true },
+  published: { type: Boolean, default: false, index: true },
+  freeEntry: { type: Boolean, default: true },
+  startsAt: { type: Date, default: null },
+  rules: { type: String, default: '', maxlength: 5000 },
+  roomId: { type: String, default: '', maxlength: 40 },
+  roomPassword: { type: String, default: '', maxlength: 40 },
+  showRoom: { type: Boolean, default: false },
+  winnerUid: { type: String, default: '', maxlength: 20 },
+  winnerName: { type: String, default: '', maxlength: 100 },
+  booyahImage: { type: String, default: '' },
+  participants: [{
+    uid: { type: String, required: true },
+    playerName: { type: String, default: '' },
+    registeredAt: { type: Date, default: Date.now }
+  }],
+  createdAt: { type: Date, default: Date.now },
+  updatedAt: { type: Date, default: Date.now }
+}, { minimize: false });
+const Tournament = mongoose.models.Tournament || mongoose.model('Tournament', tournamentSchema);
+
 
 
 
@@ -2437,6 +2468,121 @@ app.patch('/api/admin/mini-creadores/:id', ...adminOnly, async (req, res) => {
   return res.status(400).json({ success: false, error: 'Acción no válida.' });
 });
 
+
+ 
+// TORNEOS STRIX: consulta pública, inscripción verificada y administración.
+function publicTournament(tournament) {
+  if (!tournament) return null;
+  const data = tournament.toObject ? tournament.toObject() : { ...tournament };
+  const roomVisible = data.status === 'live' && data.showRoom === true;
+  return {
+    id: String(data._id), title: data.title, description: data.description, game: data.game,
+    format: data.format, mode: data.mode, maxPlayers: data.maxPlayers,
+    participantCount: data.participantCount || data.participants?.length || 0,
+    status: data.status, freeEntry: data.freeEntry, startsAt: data.startsAt,
+    rules: data.rules, showRoom: roomVisible,
+    roomId: roomVisible ? data.roomId : '', roomPassword: roomVisible ? data.roomPassword : '',
+    winnerUid: data.winnerUid, winnerName: data.winnerName, booyahImage: data.booyahImage,
+    participants: (data.participants || []).map(p => ({ id: String(p._id), uid: p.uid, playerName: p.playerName, registeredAt: p.registeredAt })),
+    createdAt: data.createdAt, updatedAt: data.updatedAt
+  };
+}
+app.get('/api/torneos/activo', async (req, res) => {
+  const tournament = await Tournament.findOne({ published: true, status: { $ne: 'draft' } }).sort({ createdAt: -1 }).lean();
+  res.set('Cache-Control', 'no-store, max-age=0');
+  res.json({ success: true, tournament: publicTournament(tournament) });
+});
+app.post('/api/torneos/inscripcion', verifyLimiter, async (req, res) => {
+  const uid = String(req.body?.uid || '').trim();
+  if (!/^\\d{6,15}$/.test(uid)) return res.status(400).json({ success: false, error: 'Introduce un ID de Free Fire válido de entre 6 y 15 dígitos.' });
+  const tournament = await Tournament.findOne({ published: true, status: 'open' }).sort({ createdAt: -1 });
+  if (!tournament) return res.status(409).json({ success: false, error: 'No hay inscripciones abiertas en este momento.' });
+  if ((tournament.participantCount || 0) >= tournament.maxPlayers) return res.status(409).json({ success: false, error: 'Los cupos de este torneo ya están completos.' });
+  if (tournament.participants.some(p => p.uid === uid)) return res.status(409).json({ success: false, error: 'Este ID ya está inscrito en el torneo.' });
+  const verification = await processUidVerification(uid, req.clientIp);
+  if (!verification?.valid) return res.status(400).json({ success: false, error: verification?.error || 'No se pudo verificar este ID de Free Fire. Comprueba el número e inténtalo de nuevo.' });
+  const playerName = cleanText(verification.playerName || verification.AccountName || 'Jugador Free Fire', 100);
+  const updated = await Tournament.findOneAndUpdate(
+    { _id: tournament._id, published: true, status: 'open', participantCount: { $lt: tournament.maxPlayers }, 'participants.uid': { $ne: uid } },
+    { $push: { participants: { uid, playerName, registeredAt: new Date() } }, $inc: { participantCount: 1 }, $set: { updatedAt: new Date() } },
+    { new: true, runValidators: true }
+  );
+  if (!updated) {
+    const latest = await Tournament.findById(tournament._id).select('status participantCount maxPlayers participants.uid').lean();
+    if (latest?.participants?.some(p => p.uid === uid)) return res.status(409).json({ success: false, error: 'Este ID ya está inscrito en el torneo.' });
+    return res.status(409).json({ success: false, error: latest?.status !== 'open' ? 'Las inscripciones ya fueron cerradas.' : 'Los cupos de este torneo se acaban de completar.' });
+  }
+  res.status(201).json({ success: true, message: '¡Inscripción confirmada! Ya estás dentro del torneo.', participant: { uid, playerName }, participantCount: updated.participantCount });
+});
+app.get('/api/admin/torneos', ...adminOnly, async (req, res) => {
+  const tournaments = await Tournament.find().sort({ createdAt: -1 }).limit(100).lean();
+  res.set('Cache-Control', 'no-store, max-age=0');
+  res.json({ success: true, tournaments: tournaments.map(publicTournament) });
+});
+app.post('/api/admin/torneos', ...adminOnly, async (req, res) => {
+  const title = cleanText(req.body?.title || 'Torneo STRIX', 120);
+  const maxPlayers = Math.max(1, Math.min(500, Math.floor(Number(req.body?.maxPlayers) || 50)));
+  const mode = ['Solo','Dúo','Escuadra'].includes(req.body?.mode) ? req.body.mode : 'Solo';
+  const status = ['draft','open','closed','live','finished'].includes(req.body?.status) ? req.body.status : 'draft';
+  const tournament = await Tournament.create({
+    title, description: cleanText(req.body?.description, 3000), game: 'Free Fire', format: 'BR', mode,
+    maxPlayers, status, published: req.body?.published === true, freeEntry: req.body?.freeEntry !== false,
+    startsAt: req.body?.startsAt ? new Date(req.body.startsAt) : null,
+    rules: cleanText(req.body?.rules, 5000), updatedAt: new Date()
+  });
+  res.status(201).json({ success: true, tournament: publicTournament(tournament) });
+});
+app.patch('/api/admin/torneos/:id', ...adminOnly, async (req, res) => {
+  if (!validObjectId(req.params.id)) return res.status(400).json({ success: false, error: 'Torneo no válido.' });
+  const tournament = await Tournament.findById(req.params.id);
+  if (!tournament) return res.status(404).json({ success: false, error: 'Torneo no encontrado.' });
+  const body = req.body || {};
+  if (body.title !== undefined) tournament.title = cleanText(body.title, 120);
+  if (body.description !== undefined) tournament.description = cleanText(body.description, 3000);
+  if (body.maxPlayers !== undefined) {
+    const cap = Math.floor(Number(body.maxPlayers));
+    if (!Number.isInteger(cap) || cap < 1 || cap > 500 || cap < tournament.participantCount) return res.status(400).json({ success: false, error: 'El límite debe estar entre los inscritos actuales y 500 jugadores.' });
+    tournament.maxPlayers = cap;
+  }
+  if (body.mode !== undefined && ['Solo','Dúo','Escuadra'].includes(body.mode)) tournament.mode = body.mode;
+  if (body.status !== undefined) {
+    if (!['draft','open','closed','live','finished'].includes(body.status)) return res.status(400).json({ success: false, error: 'Estado de torneo no válido.' });
+    tournament.status = body.status;
+  }
+  if (body.published !== undefined) tournament.published = body.published === true;
+  if (body.freeEntry !== undefined) tournament.freeEntry = body.freeEntry === true;
+  if (body.startsAt !== undefined) tournament.startsAt = body.startsAt ? new Date(body.startsAt) : null;
+  if (body.rules !== undefined) tournament.rules = cleanText(body.rules, 5000);
+  if (body.roomId !== undefined) tournament.roomId = cleanText(body.roomId, 40);
+  if (body.roomPassword !== undefined) tournament.roomPassword = cleanText(body.roomPassword, 40);
+  if (body.showRoom !== undefined) tournament.showRoom = body.showRoom === true;
+  if (body.winnerUid !== undefined) tournament.winnerUid = cleanText(body.winnerUid, 20);
+  if (body.winnerName !== undefined) tournament.winnerName = cleanText(body.winnerName, 100);
+  tournament.updatedAt = new Date();
+  await tournament.save();
+  res.json({ success: true, tournament: publicTournament(tournament) });
+});
+app.post('/api/admin/torneos/:id/booyah', ...adminOnly, upload.single('booyah'), async (req, res) => {
+  if (!validObjectId(req.params.id)) return res.status(400).json({ success: false, error: 'Torneo no válido.' });
+  if (!req.file) return res.status(400).json({ success: false, error: 'Selecciona una imagen JPG, PNG o WEBP.' });
+  const tournament = await Tournament.findById(req.params.id);
+  if (!tournament) return res.status(404).json({ success: false, error: 'Torneo no encontrado.' });
+  tournament.booyahImage = 'data:' + req.file.mimetype + ';base64,' + req.file.buffer.toString('base64');
+  tournament.updatedAt = new Date();
+  await tournament.save();
+  res.json({ success: true, message: 'Captura del Booyah guardada.', tournament: publicTournament(tournament) });
+});
+app.delete('/api/admin/torneos/:id/participantes/:participantId', ...adminOnly, async (req, res) => {
+  if (!validObjectId(req.params.id) || !validObjectId(req.params.participantId)) return res.status(400).json({ success: false, error: 'Inscripción no válida.' });
+  const updated = await Tournament.findOneAndUpdate(
+    { _id: req.params.id, 'participants._id': req.params.participantId },
+    { $pull: { participants: { _id: req.params.participantId } }, $inc: { participantCount: -1 }, $set: { updatedAt: new Date() } },
+    { new: true }
+  );
+  if (!updated) return res.status(404).json({ success: false, error: 'Jugador no encontrado.' });
+  res.json({ success: true, tournament: publicTournament(updated) });
+});
+ 
 // ADMIN: usuarios, estadísticas y pagos
 // -----------------------------------------------------------------------------
 app.get('/api/admin/usuarios', ...adminOnly, async (req, res) => {
