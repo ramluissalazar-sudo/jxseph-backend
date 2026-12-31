@@ -2494,7 +2494,7 @@ app.get('/api/torneos/activo', async (req, res) => {
 });
 app.post('/api/torneos/inscripcion', verifyLimiter, async (req, res) => {
   const uid = String(req.body?.uid || '').trim();
-  if (!/^\\d{6,15}$/.test(uid)) return res.status(400).json({ success: false, error: 'Introduce un ID de Free Fire válido de entre 6 y 15 dígitos.' });
+  if (!/^[0-9]{6,15}$/.test(uid)) return res.status(400).json({ success: false, error: 'Introduce un ID de Free Fire válido de entre 6 y 15 dígitos.' });
   const tournament = await Tournament.findOne({ published: true, status: 'open' }).sort({ createdAt: -1 });
   if (!tournament) return res.status(409).json({ success: false, error: 'No hay inscripciones abiertas en este momento.' });
   if ((tournament.participantCount || 0) >= tournament.maxPlayers) return res.status(409).json({ success: false, error: 'Los cupos de este torneo ya están completos.' });
